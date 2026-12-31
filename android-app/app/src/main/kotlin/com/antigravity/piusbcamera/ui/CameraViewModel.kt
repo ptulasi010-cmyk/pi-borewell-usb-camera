@@ -28,6 +28,7 @@ import java.io.File
 enum class ConnectionStatus {
     DISCONNECTED,
     CONNECTING,
+    WAITING_FOR_CAMERA,
     LIVE,
     ERROR
 }
@@ -185,53 +186,80 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         startTelemetryPolling(url, httpControlPort)
 
         if (protocol == StreamProtocol.MJPEG) {
+            val hostPort = PiDiscoveryAndApi.extractHostAndHttpPort(url, httpControlPort)
             streamJob = viewModelScope.launch {
-                try {
-                    mjpegClient.stream(url).collect { frame ->
-                        // Smooth 500ms Gray-World Auto-AWB + LED Glare estimator (< 0.5 ms on 16x16 sample)
-                        val now = System.currentTimeMillis()
-                        var nextBalance = _uiState.value.colorBalance
-                        if (_uiState.value.colorMode == ColorCorrectionMode.AUTO && now - lastAwbSampleTimeMs >= 500L) {
-                            lastAwbSampleTimeMs = now
-                            nextBalance = withContext(Dispatchers.Default) {
-                                estimateAutoBalance(frame.bitmap, nextBalance)
+                while (isActive) {
+                    try {
+                        mjpegClient.stream(url).collect { frame ->
+                            val now = System.currentTimeMillis()
+                            var nextBalance = _uiState.value.colorBalance
+                            if (_uiState.value.colorMode == ColorCorrectionMode.AUTO && now - lastAwbSampleTimeMs >= 500L) {
+                                lastAwbSampleTimeMs = now
+                                nextBalance = withContext(Dispatchers.Default) {
+                                    estimateAutoBalance(frame.bitmap, nextBalance)
+                                }
                             }
-                        }
 
-                        activeRecorder?.let { rec ->
-                            withContext(Dispatchers.Default) {
-                                rec.encodeFrame(frame.bitmap)
+                            activeRecorder?.let { rec ->
+                                withContext(Dispatchers.Default) {
+                                    rec.encodeFrame(frame.bitmap)
+                                }
+                            }
+                            _uiState.update {
+                                it.copy(
+                                    status = ConnectionStatus.LIVE,
+                                    errorMessage = null,
+                                    currentBitmap = frame.bitmap,
+                                    videoWidth = frame.width,
+                                    videoHeight = frame.height,
+                                    liveFps = frame.fps,
+                                    bitrateKbps = frame.bitrateKbps,
+                                    colorBalance = nextBalance
+                                )
                             }
                         }
-                        _uiState.update {
-                            it.copy(
-                                status = ConnectionStatus.LIVE,
-                                errorMessage = null,
-                                currentBitmap = frame.bitmap,
-                                videoWidth = frame.width,
-                                videoHeight = frame.height,
-                                liveFps = frame.fps,
-                                bitrateKbps = frame.bitrateKbps,
-                                colorBalance = nextBalance
-                            )
+                    } catch (e: Exception) {
+                        if (!isActive) break
+                        // Check if Pi 3B+ is online and simply waiting for a physical USB camera to be plugged in (HTTP 503)
+                        val piStat = hostPort?.let { PiDiscoveryAndApi.fetchPiStatus(it.first, it.second) }
+                        if (piStat != null && !piStat.cameraConnected) {
+                            _uiState.update {
+                                it.copy(
+                                    status = ConnectionStatus.WAITING_FOR_CAMERA,
+                                    telemetry = piStat,
+                                    currentBitmap = null,
+                                    liveFps = 0f,
+                                    errorMessage = null
+                                )
+                            }
+                            delay(1500L)
+                            continue
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    status = ConnectionStatus.ERROR,
+                                    errorMessage = e.localizedMessage ?: "Unable to reach Pi 3B+ stream"
+                                )
+                            }
+                            break
                         }
                     }
-                    if (isActive && _uiState.value.status != ConnectionStatus.DISCONNECTED) {
+
+                    if (!isActive) break
+                    // Stream ended cleanly (e.g., USB camera unplugged mid-session); check if Pi is waiting for re-plug
+                    val piStat = hostPort?.let { PiDiscoveryAndApi.fetchPiStatus(it.first, it.second) }
+                    if (piStat != null && !piStat.cameraConnected) {
                         _uiState.update {
                             it.copy(
-                                status = ConnectionStatus.ERROR,
-                                errorMessage = "Stream closed by Pi 3B+"
+                                status = ConnectionStatus.WAITING_FOR_CAMERA,
+                                telemetry = piStat,
+                                currentBitmap = null,
+                                liveFps = 0f
                             )
                         }
-                    }
-                } catch (e: Exception) {
-                    if (isActive) {
-                        _uiState.update {
-                            it.copy(
-                                status = ConnectionStatus.ERROR,
-                                errorMessage = e.localizedMessage ?: "Unable to reach Pi 3B+ stream"
-                            )
-                        }
+                        delay(1500L)
+                    } else {
+                        delay(1000L)
                     }
                 }
             }
@@ -269,6 +297,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 status = ConnectionStatus.DISCONNECTED,
+                currentBitmap = null,
                 liveFps = 0f,
                 bitrateKbps = 0,
                 errorMessage = null
@@ -282,11 +311,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onRtspStateChanged(isPlaying: Boolean, error: String?) {
         if (_uiState.value.protocol != StreamProtocol.RTSP) return
-        _uiState.update {
+        _uiState.update { state ->
             when {
-                error != null -> it.copy(status = ConnectionStatus.ERROR, errorMessage = error)
-                isPlaying -> it.copy(status = ConnectionStatus.LIVE, errorMessage = null)
-                else -> it
+                error != null && state.telemetry?.cameraConnected == false -> {
+                    state.copy(status = ConnectionStatus.WAITING_FOR_CAMERA, errorMessage = null)
+                }
+                error != null -> state.copy(status = ConnectionStatus.ERROR, errorMessage = error)
+                isPlaying -> state.copy(status = ConnectionStatus.LIVE, errorMessage = null)
+                else -> state
             }
         }
     }
@@ -299,13 +331,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val status = PiDiscoveryAndApi.fetchPiStatus(hostPort.first, hostPort.second)
                 if (status != null) {
                     _uiState.update { state ->
+                        val nextStatus = when {
+                            !status.cameraConnected && state.status != ConnectionStatus.DISCONNECTED ->
+                                ConnectionStatus.WAITING_FOR_CAMERA
+                            status.cameraConnected && state.status == ConnectionStatus.WAITING_FOR_CAMERA &&
+                                state.protocol == StreamProtocol.RTSP ->
+                                ConnectionStatus.CONNECTING
+                            else -> state.status
+                        }
                         state.copy(
+                            status = nextStatus,
                             telemetry = status,
                             liveFps = if (state.protocol == StreamProtocol.RTSP) status.fpsActual.toFloat() else state.liveFps
                         )
                     }
                 }
-                delay(2500L)
+                delay(2000L)
             }
         }
     }

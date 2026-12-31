@@ -2,27 +2,25 @@
 """
 Pi 3B+ Wireless USB/UVC Camera Streamer & Control Server
 ========================================================
-Optimized for Raspberry Pi 3B+ (1.4GHz Cortex-A53, 1GB RAM, USB 2.0 + 802.11ac Wi-Fi):
+Real-camera hot-plug streaming server for Raspberry Pi 3B+:
+- Automatically detects USB/UVC cameras (/dev/video*) when plugged in and resumes on hot-plug
 - Zero-reencode V4L2 MJPEG passthrough via FFmpeg (<5% CPU at 720p30/1080p30)
-- Automatic fallback to OpenCV V4L2, rpicam-vid (CSI camera), or synthetic Borewell test camera
+- Automatic fallback to YUYV->MJPEG encode, OpenCV V4L2, or rpicam-vid (Pi CSI camera)
+- No synthetic/animated frames: strictly streams real camera hardware when connected
 - TCP_NODELAY multipart MJPEG streaming (/stream.mjpg) & instant snapshots (/snapshot.jpg)
 - JSON telemetry (/api/status) & live V4L2 camera reconfiguration (/api/config)
 - UDP LAN broadcast responder (port 5055) for zero-config discovery from the Android app
-- Interactive Web Monitor (/) mirroring the Android GPU ColorMatrix Auto-AWB & Borewell Preset
 """
 
 from __future__ import annotations
 
 import argparse
 import glob
-import io
 import json
 import logging
-import math
 import os
 import shutil
 import socket
-import struct
 import subprocess
 import threading
 import time
@@ -77,11 +75,42 @@ def is_port_open(host: str, port: int, timeout: float = 0.15) -> bool:
         return False
 
 
+def _is_video_capture_node(device_path: str) -> bool:
+    """Return True if V4L2 node supports actual video capture (skips UVC metadata-only nodes)."""
+    if not os.path.exists(device_path):
+        return False
+    if not shutil.which("v4l2-ctl"):
+        return True
+    try:
+        res = subprocess.run(
+            ["v4l2-ctl", "-d", device_path, "--list-formats"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        # Video capture nodes list pixel formats like [0]: 'MJPG' or 'YUYV'
+        return "[0]:" in res.stdout
+    except Exception:
+        return True
+
+
 def list_v4l2_devices() -> list[dict[str, str]]:
-    """Enumerate V4L2 video capture devices (/dev/video*)."""
+    """Enumerate connected physical V4L2 video capture devices (/dev/video0..9)."""
     devices: list[dict[str, str]] = []
     for path in sorted(glob.glob("/dev/video*")):
         dev_name = os.path.basename(path)
+        # Skip Pi BCM2835 internal codec/ISP nodes (/dev/video10+)
+        try:
+            idx = int(dev_name.replace("video", ""))
+            if idx >= 10:
+                continue
+        except ValueError:
+            continue
+
+        if not _is_video_capture_node(path):
+            continue
+
         sys_name_path = f"/sys/class/video4linux/{dev_name}/name"
         friendly = path
         if os.path.exists(sys_name_path):
@@ -90,14 +119,25 @@ def list_v4l2_devices() -> list[dict[str, str]]:
                     friendly = f.read().strip()
             except OSError:
                 pass
-        try:
-            idx = int(dev_name.replace("video", ""))
-            if idx >= 10:
-                continue
-        except ValueError:
-            pass
         devices.append({"device": path, "name": friendly})
     return devices
+
+
+def has_csi_camera() -> bool:
+    """Check if a Raspberry Pi CSI camera is connected via rpicam-vid --list-cameras."""
+    if not shutil.which("rpicam-vid"):
+        return False
+    try:
+        res = subprocess.run(
+            ["rpicam-vid", "--list-cameras"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return "Available cameras" in res.stdout and "No cameras available" not in res.stdout
+    except Exception:
+        return False
 
 
 def apply_v4l2_controls(device: str, controls: dict[str, int]) -> dict[str, Any]:
@@ -131,116 +171,29 @@ def apply_v4l2_controls(device: str, controls: dict[str, int]) -> dict[str, Any]
     return {"applied": applied, "supported": True}
 
 
-def _generate_borewell_test_jpeg(width: int, height: int, frame_idx: int) -> bytes:
-    """
-    Generate an animated simulated IR-less Borewell UVC Probe feed (warm red/orange rock cast
-    with a moving bright white LED glare hotspot) so GPU ColorMatrix Auto-AWB & Borewell Preset
-    can be visually verified live even without physical camera hardware plugged in.
-    """
-    ts = time.strftime("%H:%M:%S")
-    try:
-        from PIL import Image, ImageDraw  # type: ignore
-
-        # Render at 1/2 internal resolution and upscale for low CPU usage at 30 FPS
-        rw = max(320, width // 2)
-        rh = max(180, height // 2)
-        # Warm IR-less red/orange rock shaft ambient cast (R=156, G=88, B=52)
-        img = Image.new("RGB", (rw, rh), (156, 88, 52))
-        draw = ImageDraw.Draw(img)
-
-        cx, cy = rw // 2, rh // 2
-        max_r = int(min(rw, rh) * 0.48)
-        # Concentric borewell shaft strata rings scrolling with depth
-        phase = (frame_idx * 3) % 36
-        for r in range(max_r, 24, -18):
-            rr = max(12, r - phase // 2)
-            shade_scale = 0.55 + 0.45 * (rr / max_r)
-            col = (
-                min(255, int(182 * shade_scale)),
-                min(255, int(98 * shade_scale)),
-                min(255, int(58 * shade_scale)),
-            )
-            outline = (
-                min(255, col[0] + 26),
-                min(255, col[1] + 18),
-                min(255, col[2] + 14),
-            )
-            draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=col, outline=outline, width=2)
-
-        # Dark central shaft cavity
-        cavity_r = max(18, int(min(rw, rh) * 0.13))
-        draw.ellipse(
-            [cx - cavity_r, cy - cavity_r, cx + cavity_r, cy + cavity_r],
-            fill=(38, 22, 16),
-            outline=(110, 62, 38),
-            width=2,
-        )
-
-        # Simulated white LED ring glare hotspot drifting gently along shaft wall
-        gx = int(cx + math.cos(frame_idx * 0.06) * (rw * 0.20))
-        gy = int(cy + math.sin(frame_idx * 0.05) * (rh * 0.16))
-        for halo_r, rgb in [
-            (int(min(rw, rh) * 0.18), (225, 165, 125)),
-            (int(min(rw, rh) * 0.12), (246, 224, 204)),
-            (int(min(rw, rh) * 0.07), (255, 252, 248)),
-        ]:
-            draw.ellipse([gx - halo_r, gy - halo_r, gx + halo_r, gy + halo_r], fill=rgb)
-
-        # Water table / mineral veins marker lines
-        depth_m = 12.4 + (frame_idx % 300) * 0.02
-        draw.rectangle([8, 8, rw - 9, rh - 9], outline=(215, 140, 95), width=2)
-        draw.text((18, 14), f"PI 3B+ BOREWELL UVC PROBE SIM  [{width}x{height}]", fill=(255, 245, 235))
-        draw.text((18, 32), f"DEPTH {depth_m:05.2f}m   {ts}   FRAME #{frame_idx}", fill=(255, 225, 190))
-
-        if (rw, rh) != (width, height):
-            img = img.resize((width, height), Image.Resampling.BILINEAR)
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=82)
-        return buf.getvalue()
-    except ImportError:
-        pass
-
-    comment = f"PI3B+{width}x{height}#{frame_idx}@{ts}".encode("ascii")
-    com_seg = b"\xff\xfe" + struct.pack(">H", len(comment) + 2) + comment
-    minimal_jpeg_body = bytes.fromhex(
-        "ffe000104a46494600010101004800480000"
-        "ffdb004300100b0c0e0c0a100e0d0e1211101318281a181616183123251d283a333d3c39333837"
-        "40485c4e404457453738506d51575f626768673e4d71797064785c656763"
-        "ffc0000b080010001001011100"
-        "ffc4001f0000010501010101010100000000000000000102030405060708090a0b"
-        "ffc400b5100002010303020403050504040000017d010203000411051221314106135161072271"
-        "14328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a"
-        "434445664748494a535455565758595a636465666768696a737475767778797a83848586878889"
-        "8a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3"
-        "d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
-        "ffda0008010100003f00d2cf20ffd9"
-    )
-    return SOI + com_seg + minimal_jpeg_body
-
-
 class CameraFrameHub:
-    """Thread-safe frame broadcaster supporting multiple concurrent Android viewers."""
+    """Thread-safe live camera broadcaster with automatic USB hot-plug detection."""
 
     def __init__(
         self,
-        device: str,
+        preferred_device: str,
         width: int,
         height: int,
         fps: int,
         quality: int = 85,
         rtsp_port: int = 8554,
-        force_test_pattern: bool = False,
     ) -> None:
-        self.device = device
+        self.preferred_device = preferred_device
+        self.active_device = preferred_device
         self.width = width
         self.height = height
         self.fps = fps
         self.quality = quality
         self.rtsp_port = rtsp_port
-        self.force_test_pattern = force_test_pattern
 
-        self.backend = "initializing"
-        self.camera_name = "USB Camera"
+        self.camera_connected = False
+        self.backend = "waiting-for-camera"
+        self.camera_name = "No USB Camera Connected"
         self.controls: dict[str, int] = {}
 
         self._cond = threading.Condition()
@@ -269,6 +222,8 @@ class CameraFrameHub:
                 self._proc.wait(timeout=2)
             except Exception:
                 self._proc.kill()
+        with self._cond:
+            self._cond.notify_all()
         if self._worker and self._worker.is_alive():
             self._worker.join(timeout=3)
 
@@ -281,8 +236,8 @@ class CameraFrameHub:
         controls: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         need_restart = False
-        if device and device != self.device:
-            self.device = device
+        if device and device != self.preferred_device:
+            self.preferred_device = device
             need_restart = True
         if width and height and (width != self.width or height != self.height):
             self.width = int(width)
@@ -293,33 +248,43 @@ class CameraFrameHub:
             need_restart = True
 
         if need_restart:
-            LOG.info("Reconfiguring camera -> %s %dx%d @ %dfps", self.device, self.width, self.height, self.fps)
+            LOG.info("Reconfiguring camera -> %s %dx%d @ %dfps", self.preferred_device, self.width, self.height, self.fps)
             self.stop()
             self.start()
 
         ctrl_res = {}
         if controls:
-            ctrl_res = apply_v4l2_controls(self.device, controls)
+            ctrl_res = apply_v4l2_controls(self.active_device, controls)
             self.controls.update(ctrl_res.get("applied", {}))
 
         return {"restarted": need_restart, "controls": ctrl_res, "status": self.status_dict(8080)}
 
     def _publish_frame(self, jpeg: bytes, fps_measure: float) -> None:
         with self._cond:
+            self.camera_connected = True
             self._latest_jpeg = jpeg
             self._frame_seq += 1
             self._fps_actual = round(fps_measure, 1)
             self._cond.notify_all()
 
+    def _set_disconnected_state(self) -> None:
+        with self._cond:
+            self.camera_connected = False
+            self.backend = "waiting-for-camera"
+            self.camera_name = "No USB Camera Connected"
+            self._latest_jpeg = None
+            self._fps_actual = 0.0
+            self._cond.notify_all()
+
     def wait_next_frame(self, last_seq: int, timeout: float = 2.0) -> tuple[int, bytes | None]:
         with self._cond:
-            if self._frame_seq == last_seq:
+            if self._frame_seq == last_seq and self.camera_connected:
                 self._cond.wait(timeout=timeout)
             return self._frame_seq, self._latest_jpeg
 
     def get_snapshot(self) -> bytes | None:
         with self._cond:
-            return self._latest_jpeg
+            return self._latest_jpeg if self.camera_connected else None
 
     def client_connected(self) -> None:
         with self._cond:
@@ -338,7 +303,8 @@ class CameraFrameHub:
             "ip": ip,
             "http_port": http_port,
             "rtsp_port": self.rtsp_port,
-            "device": self.device,
+            "camera_connected": self.camera_connected,
+            "device": self.active_device,
             "camera_name": self.camera_name,
             "backend": self.backend,
             "width": self.width,
@@ -352,39 +318,63 @@ class CameraFrameHub:
             "mjpeg_url": f"http://{ip}:{http_port}/stream.mjpg",
             "snapshot_url": f"http://{ip}:{http_port}/snapshot.jpg",
             "rtsp_url": f"rtsp://{ip}:{self.rtsp_port}/cam",
-            "rtsp_active": is_port_open("127.0.0.1", self.rtsp_port),
+            "rtsp_active": is_port_open("127.0.0.1", self.rtsp_port) and self.camera_connected,
             "apk_available": apk_exists,
             "available_devices": devs,
             "controls": self.controls,
         }
 
-    def _detect_camera_name(self) -> None:
-        for d in list_v4l2_devices():
-            if d["device"] == self.device:
-                self.camera_name = d["name"]
-                return
-        if self.force_test_pattern or not os.path.exists(self.device):
-            self.camera_name = "Borewell UVC Probe (Simulated)"
+    def _resolve_connected_v4l2_device(self) -> tuple[str, str] | None:
+        """Pick preferred V4L2 device if plugged in, otherwise auto-select first connected USB camera."""
+        devs = list_v4l2_devices()
+        for d in devs:
+            if d["device"] == self.preferred_device:
+                return d["device"], d["name"]
+        if devs:
+            return devs[0]["device"], devs[0]["name"]
+        return None
 
     def _capture_loop(self) -> None:
+        logged_waiting = False
         while not self._stop_evt.is_set():
-            self._detect_camera_name()
-            if not self.force_test_pattern and os.path.exists(self.device):
+            found = self._resolve_connected_v4l2_device()
+            if found is not None:
+                logged_waiting = False
+                dev_path, dev_name = found
+                self.active_device = dev_path
+                self.camera_name = dev_name
+                LOG.info("USB camera detected: %s (%s)", dev_name, dev_path)
+
                 if shutil.which("ffmpeg"):
-                    ok = self._run_ffmpeg_v4l2(passthrough_mjpeg=True)
-                    if not ok and not self._stop_evt.is_set():
-                        self._run_ffmpeg_v4l2(passthrough_mjpeg=False)
-                    continue
-                if self._try_opencv_v4l2():
-                    continue
-            elif not self.force_test_pattern and shutil.which("rpicam-vid"):
-                self._run_rpicam_mjpeg()
+                    ok = self._run_ffmpeg_v4l2(dev_path, passthrough_mjpeg=True)
+                    if not ok and not self._stop_evt.is_set() and os.path.exists(dev_path):
+                        self._run_ffmpeg_v4l2(dev_path, passthrough_mjpeg=False)
+                else:
+                    self._try_opencv_v4l2(dev_path)
+
+                # If we exited the capture process, the camera was unplugged or reconfigured
+                self._set_disconnected_state()
+                self._stop_evt.wait(0.8)
                 continue
 
-            self._run_synthetic_loop()
+            if has_csi_camera():
+                logged_waiting = False
+                self.active_device = "csi0"
+                self.camera_name = "Raspberry Pi CSI Camera"
+                self._run_rpicam_mjpeg()
+                self._set_disconnected_state()
+                self._stop_evt.wait(1.0)
+                continue
+
+            # No physical camera attached yet — wait silently and hot-plug as soon as connected
+            self._set_disconnected_state()
+            if not logged_waiting:
+                LOG.info("Waiting for USB/UVC camera to be connected (polling /dev/video*)...")
+                logged_waiting = True
+            self._stop_evt.wait(1.0)
 
     def _stream_jpegs_from_pipe(self, cmd: list[str], backend_label: str) -> bool:
-        LOG.info("Starting capture [%s]: %s", backend_label, " ".join(cmd))
+        LOG.info("Starting live capture [%s]: %s", backend_label, " ".join(cmd))
         self.backend = backend_label
         try:
             self._proc = subprocess.Popen(
@@ -438,7 +428,7 @@ class CameraFrameHub:
                 self._proc.terminate()
         return got_any
 
-    def _run_ffmpeg_v4l2(self, passthrough_mjpeg: bool) -> bool:
+    def _run_ffmpeg_v4l2(self, device_path: str, passthrough_mjpeg: bool) -> bool:
         if passthrough_mjpeg:
             cmd = [
                 "ffmpeg",
@@ -458,7 +448,7 @@ class CameraFrameHub:
                 "-video_size",
                 f"{self.width}x{self.height}",
                 "-i",
-                self.device,
+                device_path,
                 "-c:v",
                 "copy",
                 "-f",
@@ -484,7 +474,7 @@ class CameraFrameHub:
             "-video_size",
             f"{self.width}x{self.height}",
             "-i",
-            self.device,
+            device_path,
             "-c:v",
             "mjpeg",
             "-q:v",
@@ -517,14 +507,14 @@ class CameraFrameHub:
         ]
         return self._stream_jpegs_from_pipe(cmd, "rpicam-vid-mjpeg")
 
-    def _try_opencv_v4l2(self) -> bool:
+    def _try_opencv_v4l2(self, device_path: str) -> bool:
         try:
             import cv2  # type: ignore
         except ImportError:
             return False
 
         self.backend = "opencv-v4l2"
-        cap = cv2.VideoCapture(self.device, cv2.CAP_V4L2)
+        cap = cv2.VideoCapture(device_path, cv2.CAP_V4L2)
         if not cap.isOpened():
             return False
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -555,41 +545,13 @@ class CameraFrameHub:
             cap.release()
         return True
 
-    def _run_synthetic_loop(self) -> None:
-        self.backend = "borewell-test-simulator"
-        LOG.info(
-            "Running simulated Borewell UVC camera (%dx%d @ %dfps). Plug in /dev/video0 on Pi 3B+ for live UVC capture.",
-            self.width,
-            self.height,
-            self.fps,
-        )
-        interval = 1.0 / max(1, self.fps)
-        idx = 0
-        t_window = time.monotonic()
-        frames = 0
-        fps_est = float(self.fps)
-        while not self._stop_evt.is_set():
-            t0 = time.monotonic()
-            idx += 1
-            jpeg = _generate_borewell_test_jpeg(self.width, self.height, idx)
-            frames += 1
-            now = time.monotonic()
-            if now - t_window >= 1.0:
-                fps_est = frames / (now - t_window)
-                frames = 0
-                t_window = now
-            self._publish_frame(jpeg, fps_est)
-            sleep_for = interval - (time.monotonic() - t0)
-            if sleep_for > 0:
-                self._stop_evt.wait(sleep_for)
-
 
 WEB_PREVIEW_HTML = """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Pi 3B+ USB Camera & GPU Auto-AWB Live Monitor</title>
+  <title>Pi 3B+ Live USB Camera Monitor</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
@@ -599,31 +561,25 @@ WEB_PREVIEW_HTML = """<!doctype html>
       display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center;
     }
     .pill {
-      background: #073830; color: #22e6c3; padding: 5px 12px; border-radius: 999px;
-      font-size: 12px; font-weight: 700; letter-spacing: 0.3px; display: inline-flex; align-items: center; gap: 7px;
+      background: #1a2436; color: #94a3b8; padding: 5px 12px; border-radius: 999px;
+      font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 7px;
     }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: #22e6c3; display: inline-block; }
+    .pill.live { background: #073830; color: #22e6c3; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
     main { max-width: 1080px; margin: 14px auto; padding: 0 14px 28px; }
     .stage {
       position: relative; background: #04060a; border: 1px solid #1e2a40; border-radius: 16px;
       overflow: hidden; min-height: 380px; display: flex; align-items: center; justify-content: center;
     }
-    .video-row { display: flex; width: 100%; justify-content: center; align-items: center; }
+    .waiting-box { text-align: center; padding: 36px 24px; max-width: 460px; }
+    .waiting-box h3 { margin: 0 0 8px; font-size: 18px; color: #f8fafc; }
+    .waiting-box p { margin: 0; font-size: 13.5px; color: #94a3b8; line-height: 1.5; }
+    .video-row { display: none; width: 100%; justify-content: center; align-items: center; }
     .video-row img {
       width: 100%; max-height: 64vh; object-fit: contain; display: block;
-      filter: url(#gpuAwbFilter); transition: transform 0.18s ease;
+      filter: url(#gpuAwbFilter);
     }
     .video-row.sbs img { width: 50%; }
-    .grid-overlay {
-      position: absolute; inset: 0; pointer-events: none; display: none;
-      background-image:
-        linear-gradient(to right, transparent 33.3%, rgba(255,255,255,0.24) 33.3%, rgba(255,255,255,0.24) 33.5%, transparent 33.5%, transparent 66.6%, rgba(255,255,255,0.24) 66.6%, rgba(255,255,255,0.24) 66.8%, transparent 66.8%),
-        linear-gradient(to bottom, transparent 33.3%, rgba(255,255,255,0.24) 33.3%, rgba(255,255,255,0.24) 33.5%, transparent 33.5%, transparent 66.6%, rgba(255,255,255,0.24) 66.6%, rgba(255,255,255,0.24) 66.8%, transparent 66.8%);
-    }
-    .hud-bottom {
-      position: absolute; left: 14px; bottom: 12px; background: rgba(0,0,0,0.62);
-      padding: 5px 10px; border-radius: 7px; font-family: ui-monospace, monospace; font-size: 12px; color: #f1f5f9;
-    }
     .dock {
       margin-top: 12px; background: #101724; border: 1px solid #1e2a40; border-radius: 16px; padding: 14px;
     }
@@ -633,17 +589,15 @@ WEB_PREVIEW_HTML = """<!doctype html>
       padding: 7px 14px; font-size: 12.5px; font-weight: 600; cursor: pointer; text-decoration: none;
       display: inline-flex; align-items: center; gap: 6px;
     }
-    button:hover, a.dl-btn:hover { border-color: #22e6c3; }
     button.active { background: rgba(34,230,195,0.18); color: #22e6c3; border-color: #22e6c3; }
     a.dl-btn.primary { background: #22e6c3; color: #04221c; border-color: #22e6c3; font-weight: 700; }
-    .stats { margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+    .stats { margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
     .card { background: #101724; border: 1px solid #1e2a40; border-radius: 12px; padding: 12px; }
-    .label { color: #8b9bb4; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+    .label { color: #8b9bb4; font-size: 11px; text-transform: uppercase; }
     .val { font-size: 14px; font-weight: 600; margin-top: 4px; font-family: ui-monospace, monospace; word-break: break-all; }
   </style>
 </head>
 <body>
-  <!-- Exact GPU 4x5 ColorMatrix matching Android ColorFilterUtil.kt -->
   <svg width="0" height="0" style="position:absolute">
     <defs>
       <filter id="gpuAwbFilter" color-interpolation-filters="sRGB">
@@ -655,8 +609,8 @@ WEB_PREVIEW_HTML = """<!doctype html>
 
   <header>
     <div style="display:flex;align-items:center;gap:10px">
-      <strong>Pi 3B+ Wireless USB Camera Monitor</strong>
-      <span class="pill"><span class="dot"></span><span id="backend">LIVE • MJPEG</span></span>
+      <strong>Pi 3B+ Live USB Camera</strong>
+      <span class="pill" id="statusPill"><span class="dot"></span><span id="backend">WAITING FOR USB CAMERA</span></span>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <a class="dl-btn primary" href="/download/pi-usb-camera.apk" id="apkBtn">Download Android APK</a>
@@ -666,12 +620,15 @@ WEB_PREVIEW_HTML = """<!doctype html>
 
   <main>
     <div class="stage">
-      <div class="video-row" id="videoRow">
-        <img id="streamLeft" src="/stream.mjpg" crossorigin="anonymous" alt="Live Pi 3B+ USB Camera Stream" />
-        <img id="streamRight" src="/stream.mjpg" crossorigin="anonymous" alt="Right Eye SBS" style="display:none" />
+      <div class="waiting-box" id="waitingBox">
+        <h3>Waiting for USB Camera Connection</h3>
+        <p>No physical USB/UVC camera is currently detected on <code>/dev/video*</code>.<br/>
+        As soon as you plug your USB camera into the Raspberry Pi 3B+, the live video stream will start automatically.</p>
       </div>
-      <div class="grid-overlay" id="gridOverlay"></div>
-      <div class="hud-bottom" id="hudOverlay">Initializing GPU Auto-AWB...</div>
+      <div class="video-row" id="videoRow">
+        <img id="streamLeft" crossorigin="anonymous" alt="Live USB Camera Stream" />
+        <img id="streamRight" crossorigin="anonymous" alt="Right Eye SBS" style="display:none" />
+      </div>
     </div>
 
     <div class="dock">
@@ -680,8 +637,6 @@ WEB_PREVIEW_HTML = """<!doctype html>
         <button id="btnRot" onclick="rotate90()">Rotate 0°</button>
         <button id="btnMirror" onclick="toggleMirror()">Mirror</button>
         <button id="btnSbs" onclick="toggleSbs()">SBS / FPV</button>
-        <button id="btnGrid" onclick="toggleGrid()">Grid</button>
-        <button onclick="saveCorrectedSnapshot()">Capture Snapshot (.jpg)</button>
         <button onclick="setPiRes(640,480,30)">640×480</button>
         <button onclick="setPiRes(1280,720,30)">1280×720</button>
         <button onclick="setPiRes(1920,1080,30)">1920×1080</button>
@@ -689,8 +644,8 @@ WEB_PREVIEW_HTML = """<!doctype html>
     </div>
 
     <div class="stats">
-      <div class="card"><div class="label">Camera / Backend</div><div class="val" id="cam">-</div></div>
-      <div class="card"><div class="label">Resolution & Framerate</div><div class="val" id="res">-</div></div>
+      <div class="card"><div class="label">USB Camera Hardware</div><div class="val" id="cam">Waiting for /dev/video0...</div></div>
+      <div class="card"><div class="label">Resolution & Live FPS</div><div class="val" id="res">-</div></div>
       <div class="card"><div class="label">GPU AWB Matrix Gains</div><div class="val" id="awbStats">-</div></div>
       <div class="card"><div class="label">Android Stream URL</div><div class="val" id="mjpeg">-</div></div>
     </div>
@@ -699,10 +654,9 @@ WEB_PREVIEW_HTML = """<!doctype html>
   <canvas id="sampleCanvas" width="16" height="16" style="display:none"></canvas>
   <script>
     const BOREWELL_PRESET = { rGain: 0.82, gGain: 0.98, bGain: 1.20, brightnessOffset: -12.0, contrast: 1.08 };
-    let awbMode = 'AUTO'; // AUTO -> BOREWELL -> OFF
+    let awbMode = 'AUTO';
     let cb = { ...BOREWELL_PRESET };
-    let rot = 0, mirror = false, sbs = false, grid = false;
-    let camLabel = 'Borewell UVC Probe';
+    let rot = 0, mirror = false, sbs = false, wasConnected = false;
 
     function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
@@ -715,7 +669,6 @@ WEB_PREVIEW_HTML = """<!doctype html>
       }
       const s = (awbMode === 'BOREWELL') ? BOREWELL_PRESET : cb;
       const c = s.contrast;
-      // SVG feColorMatrix offset column is normalized 0..1 (Android Compose ColorMatrix is 0..255)
       const tNorm = ((-0.5 * c + 0.5) * 255.0 + s.brightnessOffset) / 255.0;
       const vals = [
         (s.rGain * c).toFixed(4), 0, 0, 0, tNorm.toFixed(4),
@@ -728,9 +681,8 @@ WEB_PREVIEW_HTML = """<!doctype html>
         `R:${s.rGain.toFixed(2)} G:${s.gGain.toFixed(2)} B:${s.bGain.toFixed(2)} Off:${s.brightnessOffset.toFixed(0)}`;
     }
 
-    // Exact port of estimateAutoBalance() from Android ColorFilterUtil.kt (500ms 16x16 Gray-World + LED Glare Guard)
     function sampleAutoBalance() {
-      if (awbMode !== 'AUTO') return;
+      if (awbMode !== 'AUTO' || !wasConnected) return;
       const img = document.getElementById('streamLeft');
       if (!img.complete || img.naturalWidth === 0) return;
       const cvs = document.getElementById('sampleCanvas');
@@ -804,63 +756,52 @@ WEB_PREVIEW_HTML = """<!doctype html>
       document.getElementById('streamRight').style.display = sbs ? 'block' : 'none';
     }
 
-    function toggleGrid() {
-      grid = !grid;
-      document.getElementById('btnGrid').classList.toggle('active', grid);
-      document.getElementById('gridOverlay').style.display = grid ? 'block' : 'none';
-    }
-
-    function saveCorrectedSnapshot() {
-      const img = document.getElementById('streamLeft');
-      if (!img.naturalWidth) return;
-      const c = document.createElement('canvas');
-      c.width = img.naturalWidth;
-      c.height = img.naturalHeight;
-      const ctx = c.getContext('2d');
-      ctx.filter = 'url(#gpuAwbFilter)';
-      ctx.drawImage(img, 0, 0);
-      const a = document.createElement('a');
-      a.download = `IMG_${Date.now()}.jpg`;
-      a.href = c.toDataURL('image/jpeg', 0.95);
-      a.click();
-    }
-
     async function setPiRes(w, h, fps) {
       await fetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ width: w, height: h, fps })
       });
-      setTimeout(() => {
-        document.getElementById('streamLeft').src = '/stream.mjpg?t=' + Date.now();
-        document.getElementById('streamRight').src = '/stream.mjpg?t=' + Date.now();
-      }, 400);
     }
 
     async function pollStatus() {
       try {
         const r = await fetch('/api/status');
         const s = await r.json();
-        camLabel = s.camera_name;
-        document.getElementById('backend').textContent = `LIVE • ${s.backend} (${s.clients} clients)`;
-        document.getElementById('cam').textContent = `${s.camera_name} (${s.device})`;
-        document.getElementById('res').textContent = `${s.width}×${s.height} @ ${s.fps_actual} FPS`;
+        const pill = document.getElementById('statusPill');
+        pill.classList.toggle('live', !!s.camera_connected);
+        document.getElementById('backend').textContent = s.camera_connected
+          ? `LIVE • ${s.backend}`
+          : 'WAITING FOR USB CAMERA';
+        document.getElementById('cam').textContent = s.camera_connected
+          ? `${s.camera_name} (${s.device})`
+          : 'Not connected — plug USB camera into Pi';
+        document.getElementById('res').textContent = s.camera_connected
+          ? `${s.width}×${s.height} @ ${s.fps_actual} FPS`
+          : `${s.width}×${s.height} (target ${s.fps_target} FPS)`;
         document.getElementById('mjpeg').textContent = s.mjpeg_url;
         document.getElementById('apkBtn').style.display = s.apk_available ? 'inline-flex' : 'none';
+
+        if (s.camera_connected && !wasConnected) {
+          wasConnected = true;
+          document.getElementById('waitingBox').style.display = 'none';
+          document.getElementById('videoRow').style.display = 'flex';
+          document.getElementById('streamLeft').src = '/stream.mjpg?t=' + Date.now();
+          document.getElementById('streamRight').src = '/stream.mjpg?t=' + Date.now();
+        } else if (!s.camera_connected && wasConnected) {
+          wasConnected = false;
+          document.getElementById('streamLeft').removeAttribute('src');
+          document.getElementById('streamRight').removeAttribute('src');
+          document.getElementById('videoRow').style.display = 'none';
+          document.getElementById('waitingBox').style.display = 'block';
+        }
       } catch (_) {}
     }
-
-    setInterval(() => {
-      const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-      const badge = (awbMode === 'OFF') ? 'AWB OFF' :
-        `AWB:${awbMode} [R${cb.rGain.toFixed(2)} G${cb.gGain.toFixed(2)} B${cb.bGain.toFixed(2)} E${cb.brightnessOffset >= 0 ? '+' : ''}${cb.brightnessOffset.toFixed(0)}]`;
-      document.getElementById('hudOverlay').textContent = `${now}  •  ${camLabel}  •  ${badge}`;
-    }, 500);
 
     applyGpuMatrix();
     setInterval(sampleAutoBalance, 500);
     pollStatus();
-    setInterval(pollStatus, 2000);
+    setInterval(pollStatus, 1500);
   </script>
 </body>
 </html>
@@ -950,9 +891,7 @@ class StreamRequestHandler(BaseHTTPRequestHandler):
         if path in ("/snapshot.jpg", "/snapshot"):
             jpeg = hub.get_snapshot()
             if jpeg is None:
-                _, jpeg = hub.wait_next_frame(0, timeout=2.0)
-            if jpeg is None:
-                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "No camera frame ready yet"})
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "No USB camera connected"})
                 return
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "image/jpeg")
@@ -963,6 +902,10 @@ class StreamRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path in ("/stream.mjpg", "/video", "/mjpeg"):
+            if not hub.camera_connected:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Waiting for USB camera connection"})
+                return
+
             self.send_response(HTTPStatus.OK)
             self.send_header("Age", "0")
             self.send_header("Cache-Control", "no-cache, private")
@@ -974,10 +917,10 @@ class StreamRequestHandler(BaseHTTPRequestHandler):
             hub.client_connected()
             seq = 0
             try:
-                while True:
+                while hub.camera_connected:
                     seq, jpeg = hub.wait_next_frame(seq, timeout=2.0)
-                    if not jpeg:
-                        continue
+                    if not hub.camera_connected or not jpeg:
+                        break
                     header = (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n"
@@ -1048,6 +991,7 @@ def run_udp_discovery_responder(hub: CameraFrameHub, http_port: int, discovery_p
                     {
                         "service": "pi-usbcam",
                         "hostname": status["hostname"],
+                        "camera_connected": status["camera_connected"],
                         "camera_name": status["camera_name"],
                         "http_port": http_port,
                         "rtsp_port": status["rtsp_port"],
@@ -1069,25 +1013,23 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--port", type=int, default=8080, help="HTTP stream & API port (default: 8080)")
     p.add_argument("--rtsp-port", type=int, default=8554, help="Companion MediaMTX RTSP port (default: 8554)")
     p.add_argument("--discovery-port", type=int, default=DISCOVERY_PORT, help="UDP discovery port (default: 5055)")
-    p.add_argument("--device", default="/dev/video0", help="V4L2 USB camera device (default: /dev/video0)")
+    p.add_argument("--device", default="/dev/video0", help="Preferred V4L2 USB camera device (default: /dev/video0)")
     p.add_argument("--width", type=int, default=1280, help="Capture width (default: 1280)")
     p.add_argument("--height", type=int, default=720, help="Capture height (default: 720)")
     p.add_argument("--fps", type=int, default=30, help="Target FPS (default: 30)")
     p.add_argument("--quality", type=int, default=85, help="JPEG quality when encoding raw YUYV (default: 85)")
-    p.add_argument("--test-pattern", action="store_true", help="Force synthetic Borewell camera stream for testing")
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     hub = CameraFrameHub(
-        device=args.device,
+        preferred_device=args.device,
         width=args.width,
         height=args.height,
         fps=args.fps,
         quality=args.quality,
         rtsp_port=args.rtsp_port,
-        force_test_pattern=args.test_pattern,
     )
     hub.start()
 
@@ -1101,7 +1043,7 @@ def main() -> None:
 
     httpd = LowLatencyHTTPServer((args.host, args.port), StreamRequestHandler, hub)
     ip = get_primary_ip()
-    LOG.info("Pi 3B+ USB Camera Streamer ready!")
+    LOG.info("Pi 3B+ Live USB Camera Streamer ready!")
     LOG.info("  MJPEG Stream : http://%s:%d/stream.mjpg", ip, args.port)
     LOG.info("  Snapshot URL : http://%s:%d/snapshot.jpg", ip, args.port)
     LOG.info("  Status API   : http://%s:%d/api/status", ip, args.port)

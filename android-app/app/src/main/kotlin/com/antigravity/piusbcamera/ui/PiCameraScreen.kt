@@ -299,6 +299,28 @@ private fun VideoViewport(
                 EmptyConnectionPrompt(onOpenConnect = onOpenConnect, isScanning = state.isScanningLan)
             }
 
+            state.status == ConnectionStatus.WAITING_FOR_CAMERA -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(28.dp)
+                ) {
+                    CircularProgressIndicator(color = AccentTeal)
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        "Pi 3B+ Connected — Waiting for USB Camera",
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Plug your USB/UVC camera into the Raspberry Pi 3B+. Live streaming will start automatically as soon as it is detected.",
+                        color = MutedText,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+
             state.status == ConnectionStatus.CONNECTING && state.protocol == StreamProtocol.MJPEG -> {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = AccentTeal)
@@ -464,6 +486,7 @@ private fun TopTelemetryHud(
             ) {
                 val dotColor = when (state.status) {
                     ConnectionStatus.LIVE -> AccentTeal
+                    ConnectionStatus.WAITING_FOR_CAMERA -> Color(0xFFFFC107)
                     ConnectionStatus.CONNECTING -> Color(0xFFFFC107)
                     ConnectionStatus.ERROR -> RecRed
                     ConnectionStatus.DISCONNECTED -> MutedText
@@ -477,6 +500,7 @@ private fun TopTelemetryHud(
                 Spacer(Modifier.width(8.dp))
                 val label = when (state.status) {
                     ConnectionStatus.LIVE -> "LIVE • ${state.protocol.name}"
+                    ConnectionStatus.WAITING_FOR_CAMERA -> "WAITING FOR USB CAMERA"
                     ConnectionStatus.CONNECTING -> "CONNECTING..."
                     ConnectionStatus.ERROR -> "STREAM ERROR"
                     ConnectionStatus.DISCONNECTED -> "TAP TO CONNECT PI 3B+"

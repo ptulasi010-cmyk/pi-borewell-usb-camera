@@ -23,6 +23,7 @@ data class PiDevice(
     val ip: String,
     val hostname: String,
     val cameraName: String,
+    val cameraConnected: Boolean = true,
     val httpPort: Int = 8080,
     val rtspPort: Int = 8554,
     val rtspActive: Boolean = false,
@@ -38,6 +39,7 @@ data class PiDevice(
 
 data class PiTelemetry(
     val hostname: String,
+    val cameraConnected: Boolean,
     val cameraName: String,
     val devicePath: String,
     val backend: String,
@@ -87,6 +89,7 @@ object PiDiscoveryAndApi {
                 ip = senderIp,
                 hostname = obj.optString("hostname", "raspberrypi"),
                 cameraName = obj.optString("camera_name", "USB Camera"),
+                cameraConnected = obj.optBoolean("camera_connected", true),
                 httpPort = obj.optInt("http_port", 8080),
                 rtspPort = obj.optInt("rtsp_port", 8554),
                 rtspActive = obj.optBoolean("rtsp_active", false),
@@ -174,6 +177,7 @@ object PiDiscoveryAndApi {
             val temp = if (obj.isNull("cpu_temp_c")) null else obj.optDouble("cpu_temp_c")
             PiTelemetry(
                 hostname = obj.optString("hostname", host),
+                cameraConnected = obj.optBoolean("camera_connected", true),
                 cameraName = obj.optString("camera_name", "USB Camera"),
                 devicePath = obj.optString("device", "/dev/video0"),
                 backend = obj.optString("backend", "unknown"),

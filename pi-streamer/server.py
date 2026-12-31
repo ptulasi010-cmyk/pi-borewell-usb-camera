@@ -4,10 +4,11 @@ Pi 3B+ Wireless USB/UVC Camera Streamer & Control Server
 ========================================================
 Optimized for Raspberry Pi 3B+ (1.4GHz Cortex-A53, 1GB RAM, USB 2.0 + 802.11ac Wi-Fi):
 - Zero-reencode V4L2 MJPEG passthrough via FFmpeg (<5% CPU at 720p30/1080p30)
-- Automatic fallback to OpenCV V4L2, rpicam-vid (CSI camera), or synthetic test camera
+- Automatic fallback to OpenCV V4L2, rpicam-vid (CSI camera), or synthetic Borewell test camera
 - TCP_NODELAY multipart MJPEG streaming (/stream.mjpg) & instant snapshots (/snapshot.jpg)
 - JSON telemetry (/api/status) & live V4L2 camera reconfiguration (/api/config)
 - UDP LAN broadcast responder (port 5055) for zero-config discovery from the Android app
+- Interactive Web Monitor (/) mirroring the Android GPU ColorMatrix Auto-AWB & Borewell Preset
 """
 
 from __future__ import annotations
@@ -41,6 +42,9 @@ DISCOVERY_MAGIC = b"PI_USBCAM_DISCOVER"
 
 SOI = b"\xff\xd8"
 EOI = b"\xff\xd9"
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DIST_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "dist"))
 
 
 def get_primary_ip() -> str:
@@ -86,7 +90,6 @@ def list_v4l2_devices() -> list[dict[str, str]]:
                     friendly = f.read().strip()
             except OSError:
                 pass
-        # Skip Pi BCM2835 internal codec/ISP nodes (/dev/video10+)
         try:
             idx = int(dev_name.replace("video", ""))
             if idx >= 10:
@@ -128,33 +131,75 @@ def apply_v4l2_controls(device: str, controls: dict[str, int]) -> dict[str, Any]
     return {"applied": applied, "supported": True}
 
 
-def _generate_minimal_bmp_or_jpeg(width: int, height: int, frame_idx: int) -> bytes:
+def _generate_borewell_test_jpeg(width: int, height: int, frame_idx: int) -> bytes:
     """
-    Generate a crisp synthetic JPEG test frame using Pillow or OpenCV if installed,
-    or a pure-Python valid baseline JPEG fallback for headless CI/test environments.
+    Generate an animated simulated IR-less Borewell UVC Probe feed (warm red/orange rock cast
+    with a moving bright white LED glare hotspot) so GPU ColorMatrix Auto-AWB & Borewell Preset
+    can be visually verified live even without physical camera hardware plugged in.
     """
     ts = time.strftime("%H:%M:%S")
     try:
         from PIL import Image, ImageDraw  # type: ignore
 
-        img = Image.new("RGB", (width, height), (14, 20, 32))
+        # Render at 1/2 internal resolution and upscale for low CPU usage at 30 FPS
+        rw = max(320, width // 2)
+        rh = max(180, height // 2)
+        # Warm IR-less red/orange rock shaft ambient cast (R=156, G=88, B=52)
+        img = Image.new("RGB", (rw, rh), (156, 88, 52))
         draw = ImageDraw.Draw(img)
-        # Animated radar sweep / test bars for latency visual verification
-        bar_x = int((math.sin(frame_idx * 0.08) * 0.4 + 0.5) * width)
-        draw.rectangle([0, 0, width - 1, height - 1], outline=(0, 210, 190), width=4)
-        draw.line([(bar_x, 20), (bar_x, height - 20)], fill=(0, 230, 180), width=4)
-        cx, cy = width // 2, height // 2
-        draw.ellipse([cx - 60, cy - 60, cx + 60, cy + 60], outline=(80, 160, 255), width=2)
-        draw.text((28, 24), f"PI 3B+ USB CAMERA TEST STREAM  [{width}x{height}]", fill=(240, 248, 255))
-        draw.text((28, 52), f"TIME {ts}   FRAME #{frame_idx}", fill=(0, 230, 180))
+
+        cx, cy = rw // 2, rh // 2
+        max_r = int(min(rw, rh) * 0.48)
+        # Concentric borewell shaft strata rings scrolling with depth
+        phase = (frame_idx * 3) % 36
+        for r in range(max_r, 24, -18):
+            rr = max(12, r - phase // 2)
+            shade_scale = 0.55 + 0.45 * (rr / max_r)
+            col = (
+                min(255, int(182 * shade_scale)),
+                min(255, int(98 * shade_scale)),
+                min(255, int(58 * shade_scale)),
+            )
+            outline = (
+                min(255, col[0] + 26),
+                min(255, col[1] + 18),
+                min(255, col[2] + 14),
+            )
+            draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=col, outline=outline, width=2)
+
+        # Dark central shaft cavity
+        cavity_r = max(18, int(min(rw, rh) * 0.13))
+        draw.ellipse(
+            [cx - cavity_r, cy - cavity_r, cx + cavity_r, cy + cavity_r],
+            fill=(38, 22, 16),
+            outline=(110, 62, 38),
+            width=2,
+        )
+
+        # Simulated white LED ring glare hotspot drifting gently along shaft wall
+        gx = int(cx + math.cos(frame_idx * 0.06) * (rw * 0.20))
+        gy = int(cy + math.sin(frame_idx * 0.05) * (rh * 0.16))
+        for halo_r, rgb in [
+            (int(min(rw, rh) * 0.18), (225, 165, 125)),
+            (int(min(rw, rh) * 0.12), (246, 224, 204)),
+            (int(min(rw, rh) * 0.07), (255, 252, 248)),
+        ]:
+            draw.ellipse([gx - halo_r, gy - halo_r, gx + halo_r, gy + halo_r], fill=rgb)
+
+        # Water table / mineral veins marker lines
+        depth_m = 12.4 + (frame_idx % 300) * 0.02
+        draw.rectangle([8, 8, rw - 9, rh - 9], outline=(215, 140, 95), width=2)
+        draw.text((18, 14), f"PI 3B+ BOREWELL UVC PROBE SIM  [{width}x{height}]", fill=(255, 245, 235))
+        draw.text((18, 32), f"DEPTH {depth_m:05.2f}m   {ts}   FRAME #{frame_idx}", fill=(255, 225, 190))
+
+        if (rw, rh) != (width, height):
+            img = img.resize((width, height), Image.Resampling.BILINEAR)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=82)
         return buf.getvalue()
     except ImportError:
         pass
 
-    # Pure-Python minimal valid baseline 16x16 grayscale JPEG with dynamic comment marker
-    # so zero external packages are strictly required for smoke testing.
     comment = f"PI3B+{width}x{height}#{frame_idx}@{ts}".encode("ascii")
     com_seg = b"\xff\xfe" + struct.pack(">H", len(comment) + 2) + comment
     minimal_jpeg_body = bytes.fromhex(
@@ -165,7 +210,7 @@ def _generate_minimal_bmp_or_jpeg(width: int, height: int, frame_idx: int) -> by
         "ffc4001f0000010501010101010100000000000000000102030405060708090a0b"
         "ffc400b5100002010303020403050504040000017d010203000411051221314106135161072271"
         "14328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a"
-        "434445464748494a535455565758595a636465666768696a737475767778797a83848586878889"
+        "434445664748494a535455565758595a636465666768696a737475767778797a83848586878889"
         "8a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3"
         "d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
         "ffda0008010100003f00d2cf20ffd9"
@@ -287,6 +332,7 @@ class CameraFrameHub:
     def status_dict(self, http_port: int) -> dict[str, Any]:
         ip = get_primary_ip()
         devs = list_v4l2_devices()
+        apk_exists = os.path.exists(os.path.join(DIST_DIR, "pi-usb-camera.apk"))
         return {
             "hostname": socket.gethostname(),
             "ip": ip,
@@ -307,6 +353,7 @@ class CameraFrameHub:
             "snapshot_url": f"http://{ip}:{http_port}/snapshot.jpg",
             "rtsp_url": f"rtsp://{ip}:{self.rtsp_port}/cam",
             "rtsp_active": is_port_open("127.0.0.1", self.rtsp_port),
+            "apk_available": apk_exists,
             "available_devices": devs,
             "controls": self.controls,
         }
@@ -316,8 +363,8 @@ class CameraFrameHub:
             if d["device"] == self.device:
                 self.camera_name = d["name"]
                 return
-        if self.force_test_pattern:
-            self.camera_name = "Pi 3B+ Synthetic Test Camera"
+        if self.force_test_pattern or not os.path.exists(self.device):
+            self.camera_name = "Borewell UVC Probe (Simulated)"
 
     def _capture_loop(self) -> None:
         while not self._stop_evt.is_set():
@@ -334,7 +381,6 @@ class CameraFrameHub:
                 self._run_rpicam_mjpeg()
                 continue
 
-            # Fallback or explicit --test-pattern mode
             self._run_synthetic_loop()
 
     def _stream_jpegs_from_pipe(self, cmd: list[str], backend_label: str) -> bool:
@@ -394,7 +440,6 @@ class CameraFrameHub:
 
     def _run_ffmpeg_v4l2(self, passthrough_mjpeg: bool) -> bool:
         if passthrough_mjpeg:
-            # Zero-reencode direct UVC MJPEG copy: minimal CPU & lowest latency on Pi 3B+
             cmd = [
                 "ffmpeg",
                 "-hide_banner",
@@ -422,7 +467,6 @@ class CameraFrameHub:
             ]
             return self._stream_jpegs_from_pipe(cmd, "ffmpeg-v4l2-mjpeg-copy")
 
-        # Raw YUYV -> MJPEG encode fallback for older webcams / EasyCap analog grabbers
         qscale = max(2, min(15, int((100 - self.quality) / 6) + 2))
         cmd = [
             "ffmpeg",
@@ -512,9 +556,9 @@ class CameraFrameHub:
         return True
 
     def _run_synthetic_loop(self) -> None:
-        self.backend = "synthetic-test-pattern"
+        self.backend = "borewell-test-simulator"
         LOG.info(
-            "Running synthetic test camera (%dx%d @ %dfps). Plug in /dev/video0 on Pi 3B+ for live UVC capture.",
+            "Running simulated Borewell UVC camera (%dx%d @ %dfps). Plug in /dev/video0 on Pi 3B+ for live UVC capture.",
             self.width,
             self.height,
             self.fps,
@@ -527,7 +571,7 @@ class CameraFrameHub:
         while not self._stop_evt.is_set():
             t0 = time.monotonic()
             idx += 1
-            jpeg = _generate_minimal_bmp_or_jpeg(self.width, self.height, idx)
+            jpeg = _generate_borewell_test_jpeg(self.width, self.height, idx)
             frames += 1
             now = time.monotonic()
             if now - t_window >= 1.0:
@@ -545,51 +589,278 @@ WEB_PREVIEW_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Pi 3B+ USB Camera Streamer</title>
+  <title>Pi 3B+ USB Camera & GPU Auto-AWB Live Monitor</title>
   <style>
     :root { color-scheme: dark; }
-    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0b0f17; color: #e5ecf6; }
-    header { padding: 14px 20px; background: #121927; border-bottom: 1px solid #1f2b40; display: flex; justify-content: space-between; align-items: center; }
-    .badge { background: #063c35; color: #36f3c8; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
-    main { max-width: 1024px; margin: 20px auto; padding: 0 16px; }
-    .viewer { background: #05070b; border: 1px solid #1f2b40; border-radius: 12px; overflow: hidden; display: flex; justify-content: center; }
-    .viewer img { width: 100%; max-height: 72vh; object-fit: contain; display: block; }
-    .stats { margin-top: 14px; display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
-    .card { background: #121927; border: 1px solid #1f2b40; border-radius: 10px; padding: 12px; font-size: 13px; }
-    .label { color: #8b9bb4; font-size: 11px; text-transform: uppercase; }
-    .val { font-size: 15px; font-weight: 600; margin-top: 4px; word-break: break-all; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #070b12; color: #e5ecf6; }
+    header {
+      padding: 12px 18px; background: #101724; border-bottom: 1px solid #1e2a40;
+      display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center;
+    }
+    .pill {
+      background: #073830; color: #22e6c3; padding: 5px 12px; border-radius: 999px;
+      font-size: 12px; font-weight: 700; letter-spacing: 0.3px; display: inline-flex; align-items: center; gap: 7px;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #22e6c3; display: inline-block; }
+    main { max-width: 1080px; margin: 14px auto; padding: 0 14px 28px; }
+    .stage {
+      position: relative; background: #04060a; border: 1px solid #1e2a40; border-radius: 16px;
+      overflow: hidden; min-height: 380px; display: flex; align-items: center; justify-content: center;
+    }
+    .video-row { display: flex; width: 100%; justify-content: center; align-items: center; }
+    .video-row img {
+      width: 100%; max-height: 64vh; object-fit: contain; display: block;
+      filter: url(#gpuAwbFilter); transition: transform 0.18s ease;
+    }
+    .video-row.sbs img { width: 50%; }
+    .grid-overlay {
+      position: absolute; inset: 0; pointer-events: none; display: none;
+      background-image:
+        linear-gradient(to right, transparent 33.3%, rgba(255,255,255,0.24) 33.3%, rgba(255,255,255,0.24) 33.5%, transparent 33.5%, transparent 66.6%, rgba(255,255,255,0.24) 66.6%, rgba(255,255,255,0.24) 66.8%, transparent 66.8%),
+        linear-gradient(to bottom, transparent 33.3%, rgba(255,255,255,0.24) 33.3%, rgba(255,255,255,0.24) 33.5%, transparent 33.5%, transparent 66.6%, rgba(255,255,255,0.24) 66.6%, rgba(255,255,255,0.24) 66.8%, transparent 66.8%);
+    }
+    .hud-bottom {
+      position: absolute; left: 14px; bottom: 12px; background: rgba(0,0,0,0.62);
+      padding: 5px 10px; border-radius: 7px; font-family: ui-monospace, monospace; font-size: 12px; color: #f1f5f9;
+    }
+    .dock {
+      margin-top: 12px; background: #101724; border: 1px solid #1e2a40; border-radius: 16px; padding: 14px;
+    }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button, a.dl-btn {
+      background: #182235; color: #e5ecf6; border: 1px solid #293852; border-radius: 999px;
+      padding: 7px 14px; font-size: 12.5px; font-weight: 600; cursor: pointer; text-decoration: none;
+      display: inline-flex; align-items: center; gap: 6px;
+    }
+    button:hover, a.dl-btn:hover { border-color: #22e6c3; }
+    button.active { background: rgba(34,230,195,0.18); color: #22e6c3; border-color: #22e6c3; }
+    a.dl-btn.primary { background: #22e6c3; color: #04221c; border-color: #22e6c3; font-weight: 700; }
+    .stats { margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+    .card { background: #101724; border: 1px solid #1e2a40; border-radius: 12px; padding: 12px; }
+    .label { color: #8b9bb4; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+    .val { font-size: 14px; font-weight: 600; margin-top: 4px; font-family: ui-monospace, monospace; word-break: break-all; }
   </style>
 </head>
 <body>
+  <!-- Exact GPU 4x5 ColorMatrix matching Android ColorFilterUtil.kt -->
+  <svg width="0" height="0" style="position:absolute">
+    <defs>
+      <filter id="gpuAwbFilter" color-interpolation-filters="sRGB">
+        <feColorMatrix id="feMatrix" type="matrix"
+          values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0" />
+      </filter>
+    </defs>
+  </svg>
+
   <header>
-    <strong>Pi 3B+ Wireless USB Camera</strong>
-    <span class="badge" id="backend">LIVE</span>
+    <div style="display:flex;align-items:center;gap:10px">
+      <strong>Pi 3B+ Wireless USB Camera Monitor</strong>
+      <span class="pill"><span class="dot"></span><span id="backend">LIVE • MJPEG</span></span>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <a class="dl-btn primary" href="/download/pi-usb-camera.apk" id="apkBtn">Download Android APK</a>
+      <a class="dl-btn" href="/download/pi-3b-streamer.tar.gz">Download Pi 3B+ Bundle (.tar.gz)</a>
+    </div>
   </header>
+
   <main>
-    <div class="viewer"><img src="/stream.mjpg" alt="Live USB Camera Stream" /></div>
+    <div class="stage">
+      <div class="video-row" id="videoRow">
+        <img id="streamLeft" src="/stream.mjpg" crossorigin="anonymous" alt="Live Pi 3B+ USB Camera Stream" />
+        <img id="streamRight" src="/stream.mjpg" crossorigin="anonymous" alt="Right Eye SBS" style="display:none" />
+      </div>
+      <div class="grid-overlay" id="gridOverlay"></div>
+      <div class="hud-bottom" id="hudOverlay">Initializing GPU Auto-AWB...</div>
+    </div>
+
+    <div class="dock">
+      <div class="chips">
+        <button id="btnAwb" class="active" onclick="cycleAwb()">AWB: AUTO</button>
+        <button id="btnRot" onclick="rotate90()">Rotate 0°</button>
+        <button id="btnMirror" onclick="toggleMirror()">Mirror</button>
+        <button id="btnSbs" onclick="toggleSbs()">SBS / FPV</button>
+        <button id="btnGrid" onclick="toggleGrid()">Grid</button>
+        <button onclick="saveCorrectedSnapshot()">Capture Snapshot (.jpg)</button>
+        <button onclick="setPiRes(640,480,30)">640×480</button>
+        <button onclick="setPiRes(1280,720,30)">1280×720</button>
+        <button onclick="setPiRes(1920,1080,30)">1920×1080</button>
+      </div>
+    </div>
+
     <div class="stats">
-      <div class="card"><div class="label">Camera</div><div class="val" id="cam">-</div></div>
-      <div class="card"><div class="label">Resolution / FPS</div><div class="val" id="res">-</div></div>
-      <div class="card"><div class="label">Pi 3B+ CPU Temp</div><div class="val" id="temp">-</div></div>
-      <div class="card"><div class="label">MJPEG URL (Android)</div><div class="val" id="mjpeg">-</div></div>
-      <div class="card"><div class="label">RTSP URL (Android)</div><div class="val" id="rtsp">-</div></div>
+      <div class="card"><div class="label">Camera / Backend</div><div class="val" id="cam">-</div></div>
+      <div class="card"><div class="label">Resolution & Framerate</div><div class="val" id="res">-</div></div>
+      <div class="card"><div class="label">GPU AWB Matrix Gains</div><div class="val" id="awbStats">-</div></div>
+      <div class="card"><div class="label">Android Stream URL</div><div class="val" id="mjpeg">-</div></div>
     </div>
   </main>
+
+  <canvas id="sampleCanvas" width="16" height="16" style="display:none"></canvas>
   <script>
-    async function poll() {
+    const BOREWELL_PRESET = { rGain: 0.82, gGain: 0.98, bGain: 1.20, brightnessOffset: -12.0, contrast: 1.08 };
+    let awbMode = 'AUTO'; // AUTO -> BOREWELL -> OFF
+    let cb = { ...BOREWELL_PRESET };
+    let rot = 0, mirror = false, sbs = false, grid = false;
+    let camLabel = 'Borewell UVC Probe';
+
+    function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+    function applyGpuMatrix() {
+      const fe = document.getElementById('feMatrix');
+      if (awbMode === 'OFF') {
+        fe.setAttribute('values', '1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0');
+        document.getElementById('awbStats').textContent = 'OFF (Raw UVC Stream)';
+        return;
+      }
+      const s = (awbMode === 'BOREWELL') ? BOREWELL_PRESET : cb;
+      const c = s.contrast;
+      // SVG feColorMatrix offset column is normalized 0..1 (Android Compose ColorMatrix is 0..255)
+      const tNorm = ((-0.5 * c + 0.5) * 255.0 + s.brightnessOffset) / 255.0;
+      const vals = [
+        (s.rGain * c).toFixed(4), 0, 0, 0, tNorm.toFixed(4),
+        0, (s.gGain * c).toFixed(4), 0, 0, tNorm.toFixed(4),
+        0, 0, (s.bGain * c).toFixed(4), 0, tNorm.toFixed(4),
+        0, 0, 0, 1, 0
+      ].join(' ');
+      fe.setAttribute('values', vals);
+      document.getElementById('awbStats').textContent =
+        `R:${s.rGain.toFixed(2)} G:${s.gGain.toFixed(2)} B:${s.bGain.toFixed(2)} Off:${s.brightnessOffset.toFixed(0)}`;
+    }
+
+    // Exact port of estimateAutoBalance() from Android ColorFilterUtil.kt (500ms 16x16 Gray-World + LED Glare Guard)
+    function sampleAutoBalance() {
+      if (awbMode !== 'AUTO') return;
+      const img = document.getElementById('streamLeft');
+      if (!img.complete || img.naturalWidth === 0) return;
+      const cvs = document.getElementById('sampleCanvas');
+      const ctx = cvs.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(img, 0, 0, 16, 16);
+      const data = ctx.getImageData(0, 0, 16, 16).data;
+
+      let sumR = 0, sumG = 0, sumB = 0, brightCount = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        sumR += r; sumG += g; sumB += b;
+        if (0.299 * r + 0.587 * g + 0.114 * b > 225) brightCount++;
+      }
+      const meanR = Math.max(1, sumR / 256);
+      const meanG = Math.max(1, sumG / 256);
+      const meanB = Math.max(1, sumB / 256);
+      const avg = (meanR + meanG + meanB) / 3.0;
+
+      const targetR = clamp(avg / meanR, 0.60, 1.55);
+      const targetG = clamp(avg / meanG, 0.75, 1.35);
+      const targetB = clamp(avg / meanB, 0.60, 1.65);
+
+      const glarePenalty = (brightCount > 24) ? -Math.min(35, (brightCount - 24) * 1.2) : 0;
+      const luma = 0.299 * meanR + 0.587 * meanG + 0.114 * meanB;
+      const targetOffset = clamp((118.0 - luma) * 0.35 + glarePenalty, -45, 25);
+
+      const alpha = 0.15;
+      cb = {
+        rGain: cb.rGain + (targetR - cb.rGain) * alpha,
+        gGain: cb.gGain + (targetG - cb.gGain) * alpha,
+        bGain: cb.bGain + (targetB - cb.bGain) * alpha,
+        brightnessOffset: cb.brightnessOffset + (targetOffset - cb.brightnessOffset) * alpha,
+        contrast: Math.abs(targetOffset) > 15 ? 1.12 : 1.05
+      };
+      applyGpuMatrix();
+    }
+
+    function cycleAwb() {
+      awbMode = (awbMode === 'AUTO') ? 'BOREWELL' : (awbMode === 'BOREWELL' ? 'OFF' : 'AUTO');
+      const btn = document.getElementById('btnAwb');
+      btn.textContent = 'AWB: ' + awbMode;
+      btn.classList.toggle('active', awbMode !== 'OFF');
+      applyGpuMatrix();
+    }
+
+    function updateTransforms() {
+      const sx = mirror ? -1 : 1;
+      const tf = `rotate(${rot}deg) scaleX(${sx})`;
+      document.getElementById('streamLeft').style.transform = tf;
+      document.getElementById('streamRight').style.transform = tf;
+    }
+
+    function rotate90() {
+      rot = (rot + 90) % 360;
+      const btn = document.getElementById('btnRot');
+      btn.textContent = `Rotate ${rot}°`;
+      btn.classList.toggle('active', rot !== 0);
+      updateTransforms();
+    }
+
+    function toggleMirror() {
+      mirror = !mirror;
+      document.getElementById('btnMirror').classList.toggle('active', mirror);
+      updateTransforms();
+    }
+
+    function toggleSbs() {
+      sbs = !sbs;
+      document.getElementById('btnSbs').classList.toggle('active', sbs);
+      document.getElementById('videoRow').classList.toggle('sbs', sbs);
+      document.getElementById('streamRight').style.display = sbs ? 'block' : 'none';
+    }
+
+    function toggleGrid() {
+      grid = !grid;
+      document.getElementById('btnGrid').classList.toggle('active', grid);
+      document.getElementById('gridOverlay').style.display = grid ? 'block' : 'none';
+    }
+
+    function saveCorrectedSnapshot() {
+      const img = document.getElementById('streamLeft');
+      if (!img.naturalWidth) return;
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth;
+      c.height = img.naturalHeight;
+      const ctx = c.getContext('2d');
+      ctx.filter = 'url(#gpuAwbFilter)';
+      ctx.drawImage(img, 0, 0);
+      const a = document.createElement('a');
+      a.download = `IMG_${Date.now()}.jpg`;
+      a.href = c.toDataURL('image/jpeg', 0.95);
+      a.click();
+    }
+
+    async function setPiRes(w, h, fps) {
+      await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ width: w, height: h, fps })
+      });
+      setTimeout(() => {
+        document.getElementById('streamLeft').src = '/stream.mjpg?t=' + Date.now();
+        document.getElementById('streamRight').src = '/stream.mjpg?t=' + Date.now();
+      }, 400);
+    }
+
+    async function pollStatus() {
       try {
         const r = await fetch('/api/status');
         const s = await r.json();
-        document.getElementById('backend').textContent = s.backend + ' (' + s.clients + ' clients)';
-        document.getElementById('cam').textContent = s.camera_name + ' (' + s.device + ')';
-        document.getElementById('res').textContent = s.width + 'x' + s.height + ' @ ' + s.fps_actual + ' fps';
-        document.getElementById('temp').textContent = s.cpu_temp_c ? (s.cpu_temp_c + ' °C') : 'N/A';
+        camLabel = s.camera_name;
+        document.getElementById('backend').textContent = `LIVE • ${s.backend} (${s.clients} clients)`;
+        document.getElementById('cam').textContent = `${s.camera_name} (${s.device})`;
+        document.getElementById('res').textContent = `${s.width}×${s.height} @ ${s.fps_actual} FPS`;
         document.getElementById('mjpeg').textContent = s.mjpeg_url;
-        document.getElementById('rtsp').textContent = s.rtsp_url + (s.rtsp_active ? ' (active)' : ' (optional)');
+        document.getElementById('apkBtn').style.display = s.apk_available ? 'inline-flex' : 'none';
       } catch (_) {}
     }
-    poll();
-    setInterval(poll, 2000);
+
+    setInterval(() => {
+      const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+      const badge = (awbMode === 'OFF') ? 'AWB OFF' :
+        `AWB:${awbMode} [R${cb.rGain.toFixed(2)} G${cb.gGain.toFixed(2)} B${cb.bGain.toFixed(2)} E${cb.brightnessOffset >= 0 ? '+' : ''}${cb.brightnessOffset.toFixed(0)}]`;
+      document.getElementById('hudOverlay').textContent = `${now}  •  ${camLabel}  •  ${badge}`;
+    }, 500);
+
+    applyGpuMatrix();
+    setInterval(sampleAutoBalance, 500);
+    pollStatus();
+    setInterval(pollStatus, 2000);
   </script>
 </body>
 </html>
@@ -610,7 +881,6 @@ class StreamRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def setup(self) -> None:
-        # Disable Nagle's algorithm so every MJPEG frame flushes immediately over Wi-Fi
         try:
             self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
@@ -618,7 +888,6 @@ class StreamRequestHandler(BaseHTTPRequestHandler):
         super().setup()
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        # Suppress noisy per-frame/status poll logs
         return
 
     def _send_json(self, code: int, payload: dict[str, Any]) -> None:
@@ -630,6 +899,20 @@ class StreamRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(raw)
+
+    def _serve_dist_file(self, filename: str, content_type: str) -> None:
+        full_path = os.path.join(DIST_DIR, filename)
+        if not os.path.isfile(full_path):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"{filename} not found in dist/"})
+            return
+        size = os.path.getsize(full_path)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()
+        with open(full_path, "rb") as f:
+            shutil.copyfileobj(f, self.wfile, length=65536)
 
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
@@ -650,6 +933,14 @@ class StreamRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+            return
+
+        if path == "/download/pi-usb-camera.apk":
+            self._serve_dist_file("pi-usb-camera.apk", "application/vnd.android.package-archive")
+            return
+
+        if path == "/download/pi-3b-streamer.tar.gz":
+            self._serve_dist_file("pi-3b-streamer.tar.gz", "application/gzip")
             return
 
         if path == "/api/status":
@@ -753,7 +1044,6 @@ def run_udp_discovery_responder(hub: CameraFrameHub, http_port: int, discovery_p
                 break
             if data.strip().startswith(DISCOVERY_MAGIC):
                 status = hub.status_dict(http_port)
-                # Use the local interface IP that actually reaches the requester if possible
                 reply = json.dumps(
                     {
                         "service": "pi-usbcam",
@@ -784,7 +1074,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--height", type=int, default=720, help="Capture height (default: 720)")
     p.add_argument("--fps", type=int, default=30, help="Target FPS (default: 30)")
     p.add_argument("--quality", type=int, default=85, help="JPEG quality when encoding raw YUYV (default: 85)")
-    p.add_argument("--test-pattern", action="store_true", help="Force synthetic live camera pattern for testing")
+    p.add_argument("--test-pattern", action="store_true", help="Force synthetic Borewell camera stream for testing")
     return p.parse_args()
 
 

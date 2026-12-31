@@ -1,0 +1,23 @@
+# Ultra-low-latency MediaMTX RTSP & WebRTC server config for Raspberry Pi 3B+
+# Exposes:
+#   RTSP   : rtsp://<pi-ip>:8554/cam   (for the Pi USB Camera Android app)
+#   WebRTC : http://<pi-ip>:8889/cam   (optional browser WebRTC preview)
+
+logLevel: info
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp, udp]
+
+rtmp: no
+hls: no
+webrtc: yes
+webrtcAddress: :8889
+
+paths:
+  cam:
+    # Automatically publish USB/UVC camera using Pi 3B+ BCM2837 hardware H.264 encoder
+    # (or direct H.264 passthrough if the USB webcam outputs native H.264)
+    runOnDemand: /opt/pi-usbcam/start_rtsp.sh
+    runOnDemandRestart: yes
+    runOnDemandStartTimeout: 10s
+    runOnDemandCloseAfter: 15s

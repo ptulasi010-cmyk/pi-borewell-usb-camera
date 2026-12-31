@@ -1,0 +1,15 @@
+[Unit]
+Description=Pi 3B+ Wireless USB/UVC Camera Streamer & Discovery Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/pi-usbcam
+ExecStart=/usr/bin/python3 /opt/pi-usbcam/server.py --device /dev/video0 --width 1280 --height 720 --fps 30 --port 8080 --rtsp-port 8554
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

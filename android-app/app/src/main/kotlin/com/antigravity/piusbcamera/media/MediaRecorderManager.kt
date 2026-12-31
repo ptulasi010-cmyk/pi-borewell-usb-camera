@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
@@ -15,7 +16,6 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.MediaStore
 import android.view.Surface
 import kotlinx.coroutines.Dispatchers
@@ -38,12 +38,23 @@ object MediaStoreHelper {
     private const val PHOTO_RELATIVE_PATH = "Pictures/PiUsbCamera"
     private const val VIDEO_RELATIVE_PATH = "Movies/PiUsbCamera"
 
-    fun stampWatermarkIfEnabled(source: Bitmap, enabled: Boolean, label: String = "Pi 3B+ USB Cam"): Bitmap {
-        if (!enabled) return source
-        val copy = source.copy(Bitmap.Config.ARGB_8888, true)
-        val canvas = Canvas(copy)
-        drawTimestampWatermark(canvas, copy.width, copy.height, label)
-        return copy
+    fun processFrameForOutput(
+        source: Bitmap,
+        colorFilter: ColorMatrixColorFilter?,
+        includeTimestamp: Boolean,
+        label: String = "Pi 3B+ USB Cam"
+    ): Bitmap {
+        if (colorFilter == null && !includeTimestamp) return source
+        val out = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+            this.colorFilter = colorFilter
+        }
+        canvas.drawBitmap(source, 0f, 0f, paint)
+        if (includeTimestamp) {
+            drawTimestampWatermark(canvas, out.width, out.height, label)
+        }
+        return out
     }
 
     fun drawTimestampWatermark(canvas: Canvas, width: Int, height: Int, label: String) {
@@ -74,12 +85,17 @@ object MediaStoreHelper {
     suspend fun saveSnapshot(
         context: Context,
         bitmap: Bitmap,
-        includeTimestamp: Boolean
+        includeTimestamp: Boolean,
+        colorFilter: ColorMatrixColorFilter? = null
     ): CapturedMediaItem? = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "IMG_${stamp}.jpg"
-        val finalBitmap = stampWatermarkIfEnabled(bitmap, includeTimestamp)
+        val finalBitmap = processFrameForOutput(
+            source = bitmap,
+            colorFilter = colorFilter,
+            includeTimestamp = includeTimestamp
+        )
 
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
@@ -96,6 +112,9 @@ object MediaStoreHelper {
             resolver.openOutputStream(uri)?.use { out ->
                 finalBitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
                 out.flush()
+            }
+            if (finalBitmap !== bitmap) {
+                finalBitmap.recycle()
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
@@ -217,15 +236,16 @@ object MediaStoreHelper {
 
 /**
  * Hardware H.264 (AVC) MP4 video recorder using MediaCodec Surface input + MediaMuxer.
- * Works across all Android SoCs without device-specific YUV stride bugs and encodes live
- * MJPEG or RTSP frames directly into a standard .mp4 file saved to Android Gallery.
+ * Applies the active AWB / Borewell ColorMatrix filter on-the-fly during drawing so recorded
+ * MP4 inspection videos match the color-corrected live monitor view.
  */
 class FrameMp4Recorder(
     private val outputFile: File,
     rawWidth: Int,
     rawHeight: Int,
     private val fps: Int = 30,
-    private val includeTimestamp: Boolean = true
+    private val includeTimestamp: Boolean = true,
+    private val colorFilterProvider: () -> ColorMatrixColorFilter? = { null }
 ) {
     // H.264 hardware encoders require even dimensions
     val width: Int = (rawWidth.coerceIn(320, 1920) / 2) * 2
@@ -271,6 +291,7 @@ class FrameMp4Recorder(
             if (!running) return
             val surface = inputSurface ?: return
             try {
+                paint.colorFilter = colorFilterProvider()
                 val canvas = surface.lockCanvas(null)
                 canvas.drawColor(Color.BLACK)
                 canvas.drawBitmap(bitmap, null, dstRect, paint)

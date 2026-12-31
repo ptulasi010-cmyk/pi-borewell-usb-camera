@@ -3,9 +3,13 @@ package com.antigravity.piusbcamera
 import com.antigravity.piusbcamera.network.PiDiscoveryAndApi
 import com.antigravity.piusbcamera.network.StreamProtocol
 import com.antigravity.piusbcamera.streaming.MjpegParser
+import com.antigravity.piusbcamera.ui.ColorBalanceState
+import com.antigravity.piusbcamera.ui.buildGpuColorMatrix
+import com.antigravity.piusbcamera.ui.estimateAutoBalanceFromPixels
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -62,5 +66,39 @@ class MjpegAndDiscoveryTest {
         val parsed = MjpegParser.readNextJpegFrame(ByteArrayInputStream(stream.toByteArray()))
         assertNotNull(parsed)
         assertArrayEquals(rawJpeg, parsed)
+    }
+
+    @Test
+    fun `buildGpuColorMatrix scales RGB gains and applies contrast and brightness offset`() {
+        val preset = ColorBalanceState.BorewellPreset
+        val cm = buildGpuColorMatrix(preset).values
+        assertEquals(20, cm.size)
+        assertEquals(preset.rGain * preset.contrast, cm[0], 0.0001f)
+        assertEquals(preset.gGain * preset.contrast, cm[6], 0.0001f)
+        assertEquals(preset.bGain * preset.contrast, cm[12], 0.0001f)
+        val expectedOffset = (-0.5f * preset.contrast + 0.5f) * 255f + preset.brightnessOffset
+        assertEquals(expectedOffset, cm[4], 0.0001f)
+    }
+
+    @Test
+    fun `estimateAutoBalance neutralizes warm red cast and pulls down white LED glare`() {
+        // Simulate 256 warm orange/red borewell pixels with a 40-pixel blown-out white LED hotspot
+        val pixels = IntArray(256) { idx ->
+            if (idx < 40) {
+                (0xFF shl 24) or (250 shl 16) or (245 shl 8) or 240 // LED hotspot > 225 luma
+            } else {
+                (0xFF shl 24) or (195 shl 16) or (115 shl 8) or 70  // Warm IR-less red/orange wall
+            }
+        }
+
+        var state = ColorBalanceState(rGain = 1.0f, gGain = 1.0f, bGain = 1.0f, brightnessOffset = 0f, contrast = 1.0f)
+        repeat(8) {
+            state = estimateAutoBalanceFromPixels(pixels, state, alpha = 0.25f)
+        }
+
+        // Red gain should drop < 1.0, Blue gain should boost > 1.0, and LED glare should push offset negative
+        assertTrue("Expected rGain < 0.90, got ${state.rGain}", state.rGain < 0.90f)
+        assertTrue("Expected bGain > 1.15, got ${state.bGain}", state.bGain > 1.15f)
+        assertTrue("Expected negative brightnessOffset for LED glare, got ${state.brightnessOffset}", state.brightnessOffset < -10f)
     }
 }

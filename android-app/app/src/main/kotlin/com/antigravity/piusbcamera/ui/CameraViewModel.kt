@@ -49,6 +49,8 @@ data class CameraUiState(
     val isRecording: Boolean = false,
     val recordingElapsedSec: Int = 0,
     val shutterFlash: Boolean = false,
+    val colorMode: ColorCorrectionMode = ColorCorrectionMode.AUTO,
+    val colorBalance: ColorBalanceState = ColorBalanceState.BorewellPreset,
     val rotationDeg: Int = 0,
     val mirrorHorizontal: Boolean = false,
     val flipVertical: Boolean = false,
@@ -68,11 +70,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private var streamJob: Job? = null
     private var telemetryJob: Job? = null
+    private var rtspAwbJob: Job? = null
     private var recordingTimerJob: Job? = null
     private var rtspRecordGrabJob: Job? = null
 
     @Volatile
     private var activeRecorder: FrameMp4Recorder? = null
+
+    @Volatile
+    private var lastAwbSampleTimeMs: Long = 0L
 
     init {
         refreshGallery()
@@ -102,6 +108,31 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleRtspTcp(forceTcp: Boolean) {
         _uiState.update { it.copy(rtspForceTcp = forceTcp) }
+    }
+
+    fun cycleColorMode() {
+        _uiState.update { state ->
+            val next = state.colorMode.next()
+            val nextBalance = if (next == ColorCorrectionMode.BOREWELL_PRESET) {
+                ColorBalanceState.BorewellPreset
+            } else {
+                state.colorBalance
+            }
+            state.copy(colorMode = next, colorBalance = nextBalance)
+        }
+    }
+
+    fun setColorMode(mode: ColorCorrectionMode) {
+        _uiState.update { state ->
+            state.copy(
+                colorMode = mode,
+                colorBalance = if (mode == ColorCorrectionMode.BOREWELL_PRESET) {
+                    ColorBalanceState.BorewellPreset
+                } else {
+                    state.colorBalance
+                }
+            )
+        }
     }
 
     fun scanForPiDevices(autoConnectFirst: Boolean = false) {
@@ -157,6 +188,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             streamJob = viewModelScope.launch {
                 try {
                     mjpegClient.stream(url).collect { frame ->
+                        // Smooth 500ms Gray-World Auto-AWB + LED Glare estimator (< 0.5 ms on 16x16 sample)
+                        val now = System.currentTimeMillis()
+                        var nextBalance = _uiState.value.colorBalance
+                        if (_uiState.value.colorMode == ColorCorrectionMode.AUTO && now - lastAwbSampleTimeMs >= 500L) {
+                            lastAwbSampleTimeMs = now
+                            nextBalance = withContext(Dispatchers.Default) {
+                                estimateAutoBalance(frame.bitmap, nextBalance)
+                            }
+                        }
+
                         activeRecorder?.let { rec ->
                             withContext(Dispatchers.Default) {
                                 rec.encodeFrame(frame.bitmap)
@@ -170,7 +211,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 videoWidth = frame.width,
                                 videoHeight = frame.height,
                                 liveFps = frame.fps,
-                                bitrateKbps = frame.bitrateKbps
+                                bitrateKbps = frame.bitrateKbps,
+                                colorBalance = nextBalance
                             )
                         }
                     }
@@ -193,8 +235,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
             }
+        } else {
+            // In RTSP mode, sample a tiny 16x16 frame twice per second for live GPU RenderEffect Auto-AWB
+            rtspAwbJob = viewModelScope.launch {
+                while (isActive) {
+                    delay(500L)
+                    val s = _uiState.value
+                    if (s.status == ConnectionStatus.LIVE && s.colorMode == ColorCorrectionMode.AUTO) {
+                        val tiny = rtspGrabber.sampleTinyBitmap16x16()
+                        if (tiny != null) {
+                            val updated = withContext(Dispatchers.Default) {
+                                estimateAutoBalance(tiny, s.colorBalance)
+                            }
+                            tiny.recycle()
+                            _uiState.update { it.copy(colorBalance = updated) }
+                        }
+                    }
+                }
+            }
         }
-        // For RTSP, RtspPlayerView composable drives playback and reports state via onRtspStateChanged
     }
 
     fun disconnect() {
@@ -203,6 +262,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         streamJob?.cancel()
         streamJob = null
+        rtspAwbJob?.cancel()
+        rtspAwbJob = null
         telemetryJob?.cancel()
         telemetryJob = null
         _uiState.update {
@@ -268,11 +329,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(shutterFlash = false) }
             }
 
+            val filter = buildAndroidColorMatrixFilter(state.colorMode, state.colorBalance)
             val saved = MediaStoreHelper.saveSnapshot(
                 context = getApplication(),
                 bitmap = bitmap,
-                includeTimestamp = state.showTimestampHud
+                includeTimestamp = state.showTimestampHud,
+                colorFilter = filter
             )
+            if (state.protocol == StreamProtocol.RTSP) {
+                bitmap.recycle()
+            }
             if (saved != null) {
                 refreshGallery()
                 postMessage("Saved snapshot ${saved.displayName} to Pictures/PiUsbCamera")
@@ -304,7 +370,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawWidth = state.videoWidth,
             rawHeight = state.videoHeight,
             fps = targetFps,
-            includeTimestamp = state.showTimestampHud
+            includeTimestamp = state.showTimestampHud,
+            colorFilterProvider = {
+                val cur = _uiState.value
+                buildAndroidColorMatrixFilter(cur.colorMode, cur.colorBalance)
+            }
         )
 
         try {
@@ -325,7 +395,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // If streaming via RTSP SurfaceView, periodically grab frames via PixelCopy into the MP4 encoder
+        // If streaming via RTSP TextureView, grab frames into the MP4 encoder
         if (state.protocol == StreamProtocol.RTSP) {
             val frameIntervalMs = (1000L / targetFps.coerceAtMost(30)).coerceAtLeast(33L)
             rtspRecordGrabJob?.cancel()
@@ -335,6 +405,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     val bmp = rtspGrabber.captureBitmap()
                     if (bmp != null) {
                         activeRecorder?.encodeFrame(bmp)
+                        bmp.recycle()
                     }
                     val wait = frameIntervalMs - (System.currentTimeMillis() - t0)
                     if (wait > 0) delay(wait)

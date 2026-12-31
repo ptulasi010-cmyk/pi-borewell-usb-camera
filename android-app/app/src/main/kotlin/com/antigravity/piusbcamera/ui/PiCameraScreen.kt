@@ -32,14 +32,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.AccessTime
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
@@ -57,7 +58,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -137,7 +137,7 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
                 .background(BgDeep)
                 .padding(innerPadding)
         ) {
-            // 1. Live Video Viewport (supports pinch-zoom, pan, double-tap reset, rotation, mirror, SBS FPV)
+            // 1. Live Video Viewport (GPU ColorMatrix AWB + pinch-zoom, pan, rotation, mirror, SBS FPV)
             VideoViewport(
                 state = state,
                 viewModel = viewModel,
@@ -189,6 +189,7 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
                     viewModel.refreshGallery()
                     showGallerySheet = true
                 },
+                onCycleAwb = { viewModel.cycleColorMode() },
                 onRotate = { viewModel.rotate90() },
                 onMirror = { viewModel.toggleMirror() },
                 onSbs = { viewModel.toggleSbsMode() },
@@ -235,6 +236,7 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
         ) {
             PiRemoteConfigSheet(
                 state = state,
+                onSelectColorMode = viewModel::setColorMode,
                 onApply = { w, h, fps, br, ct ->
                     viewModel.applyRemotePiSettings(w, h, fps, br, ct)
                     showPiConfigSheet = false
@@ -263,6 +265,14 @@ private fun VideoViewport(
     onResetZoom: () -> Unit,
     onOpenConnect: () -> Unit
 ) {
+    // GPU-accelerated Compose ColorFilter & Android 12+ RenderEffect filter (0% Pi 3B+ CPU cost)
+    val activeComposeColorFilter = remember(state.colorMode, state.colorBalance) {
+        buildComposeColorFilter(state.colorMode, state.colorBalance)
+    }
+    val activeAndroidColorFilter = remember(state.colorMode, state.colorBalance) {
+        buildAndroidColorMatrixFilter(state.colorMode, state.colorBalance)
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -309,11 +319,12 @@ private fun VideoViewport(
 
             else -> {
                 if (state.sbsFpvMode && state.protocol == StreamProtocol.MJPEG && state.currentBitmap != null) {
-                    // Side-by-Side (SBS) dual-eye mode for FPV / VR headsets (inspired by USB Camera)
+                    // Side-by-Side (SBS) dual-eye mode for FPV / VR headsets with GPU AWB ColorFilter
                     Row(modifier = Modifier.fillMaxSize()) {
                         Image(
                             bitmap = state.currentBitmap.asImageBitmap(),
                             contentDescription = "Left Eye Stream",
+                            colorFilter = activeComposeColorFilter,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .weight(1f)
@@ -323,6 +334,7 @@ private fun VideoViewport(
                         Image(
                             bitmap = state.currentBitmap.asImageBitmap(),
                             contentDescription = "Right Eye Stream",
+                            colorFilter = activeComposeColorFilter,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .weight(1f)
@@ -335,7 +347,8 @@ private fun VideoViewport(
                     if (bmp != null) {
                         Image(
                             bitmap = bmp.asImageBitmap(),
-                            contentDescription = "Pi 3B+ Live USB Camera Feed",
+                            contentDescription = "Live Borewell / Pi 3B+ Stream",
+                            colorFilter = activeComposeColorFilter,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxSize()
@@ -346,6 +359,7 @@ private fun VideoViewport(
                     RtspPlayerView(
                         rtspUrl = state.streamUrl,
                         forceTcp = state.rtspForceTcp,
+                        colorFilter = activeAndroidColorFilter,
                         grabber = viewModel.rtspGrabber,
                         onVideoSizeChanged = viewModel::onRtspVideoSize,
                         onStateChanged = viewModel::onRtspStateChanged,
@@ -371,10 +385,19 @@ private fun VideoViewport(
             }
         }
 
-        // Live Timestamp HUD Overlay
+        // Live Timestamp + Active GPU AWB Gain HUD Overlay
         if (state.showTimestampHud && state.status == ConnectionStatus.LIVE) {
+            val awbBadge = when (state.colorMode) {
+                ColorCorrectionMode.AUTO -> {
+                    val cb = state.colorBalance
+                    String.format(Locale.US, "AWB[R%.2f G%.2f B%.2f E%+.0f]", cb.rGain, cb.gGain, cb.bGain, cb.brightnessOffset)
+                }
+                ColorCorrectionMode.BOREWELL_PRESET -> "BOREWELL PRESET"
+                ColorCorrectionMode.OFF -> null
+            }
             LiveClockOverlay(
                 cameraLabel = state.telemetry?.cameraName ?: "Pi 3B+ USB Cam",
+                awbBadge = awbBadge,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(start = 16.dp, bottom = 148.dp)
@@ -384,7 +407,11 @@ private fun VideoViewport(
 }
 
 @Composable
-private fun LiveClockOverlay(cameraLabel: String, modifier: Modifier = Modifier) {
+private fun LiveClockOverlay(
+    cameraLabel: String,
+    awbBadge: String?,
+    modifier: Modifier = Modifier
+) {
     var clockText by remember { mutableStateOf("") }
     LaunchedEffect(Unit) {
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
@@ -398,8 +425,9 @@ private fun LiveClockOverlay(cameraLabel: String, modifier: Modifier = Modifier)
         color = Color.Black.copy(alpha = 0.55f),
         shape = RoundedCornerShape(6.dp)
     ) {
+        val suffix = if (awbBadge != null) "  •  $awbBadge" else ""
         Text(
-            text = "$clockText  •  $cameraLabel",
+            text = "$clockText  •  $cameraLabel$suffix",
             color = Color.White.copy(alpha = 0.9f),
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
@@ -500,6 +528,7 @@ private fun BottomControlDock(
     onToggleRecord: () -> Unit,
     onOpenPiSettings: () -> Unit,
     onOpenGallery: () -> Unit,
+    onCycleAwb: () -> Unit,
     onRotate: () -> Unit,
     onMirror: () -> Unit,
     onSbs: () -> Unit,
@@ -515,14 +544,25 @@ private fun BottomControlDock(
         shape = RoundedCornerShape(22.dp)
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-            // Quick Viewport Tool Strip (Rotate, Mirror, SBS FPV, Grid, Timestamp)
+            // Quick Viewport Tool Strip (GPU AWB, Rotate, Mirror, SBS FPV, Grid, Timestamp)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                MiniToggleChip("Rotate ${state.rotationDeg}°", Icons.Default.RotateRight, state.rotationDeg != 0, onRotate)
+                MiniToggleChip(
+                    label = state.colorMode.chipLabel,
+                    icon = Icons.Default.AutoFixHigh,
+                    selected = state.colorMode != ColorCorrectionMode.OFF,
+                    onClick = onCycleAwb
+                )
+                MiniToggleChip(
+                    label = "Rotate ${state.rotationDeg}°",
+                    icon = Icons.AutoMirrored.Filled.RotateRight,
+                    selected = state.rotationDeg != 0,
+                    onClick = onRotate
+                )
                 MiniToggleChip("Mirror", Icons.Default.Flip, state.mirrorHorizontal, onMirror)
                 MiniToggleChip("SBS / FPV", Icons.Default.ViewColumn, state.sbsFpvMode, onSbs)
                 MiniToggleChip("Grid", Icons.Default.GridOn, state.showGrid, onGrid)
@@ -545,7 +585,7 @@ private fun BottomControlDock(
                     onClick = onOpenConnect
                 )
 
-                // 2. Remote Pi 3B+ V4L2 Camera Controls
+                // 2. Remote Pi 3B+ V4L2 Camera & GPU AWB Controls
                 DockIconAction(
                     icon = Icons.Default.Settings,
                     label = "Pi Cam",
@@ -673,7 +713,7 @@ private fun EmptyConnectionPrompt(onOpenConnect: () -> Unit, isScanning: Boolean
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "Plug your USB/UVC webcam into the Raspberry Pi 3B+, connect over Wi-Fi or Pi Hotspot, and stream live low-latency MJPEG or H.264 RTSP.",
+                text = "Plug your USB/UVC probe or webcam into the Raspberry Pi 3B+, connect over Wi-Fi or Pi Hotspot, and stream live low-latency MJPEG or H.264 RTSP with GPU Auto-AWB.",
                 color = MutedText,
                 fontSize = 13.sp
             )
@@ -872,6 +912,7 @@ private fun ConnectToPiSheet(
 @Composable
 private fun PiRemoteConfigSheet(
     state: CameraUiState,
+    onSelectColorMode: (ColorCorrectionMode) -> Unit,
     onApply: (width: Int, height: Int, fps: Int, brightness: Int?, contrast: Int?) -> Unit
 ) {
     val resolutions = listOf(640 to 480, 1280 to 720, 1920 to 1080)
@@ -891,7 +932,7 @@ private fun PiRemoteConfigSheet(
             .padding(horizontal = 20.dp, vertical = 8.dp)
             .navigationBarsPadding()
     ) {
-        Text("Pi 3B+ USB Camera Controls", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text("Pi 3B+ Camera & GPU AWB Controls", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
         state.telemetry?.let { t ->
             Text(
                 "${t.cameraName} (${t.devicePath}) • Backend: ${t.backend}",
@@ -900,8 +941,20 @@ private fun PiRemoteConfigSheet(
             )
         }
 
-        Spacer(Modifier.height(14.dp))
-        Text("Capture Resolution", color = MutedText, fontSize = 13.sp)
+        Spacer(Modifier.height(12.dp))
+        Text("Phone/Tablet GPU Color Correction (0% Pi CPU)", color = MutedText, fontSize = 13.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ColorCorrectionMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = state.colorMode == mode,
+                    onClick = { onSelectColorMode(mode) },
+                    label = { Text(mode.chipLabel, fontSize = 12.sp) }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Text("Pi 3B+ Capture Resolution", color = MutedText, fontSize = 13.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             resolutions.forEach { res ->
                 FilterChip(

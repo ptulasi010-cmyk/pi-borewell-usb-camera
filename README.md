@@ -22,6 +22,7 @@ End-to-end wireless USB/UVC camera streaming system tailored for **Raspberry Pi 
 - **`android-app/`** — Native Android application (Kotlin, Jetpack Compose, AndroidX Media3 RTSP, Hardware `MediaCodec` MP4 Recorder)
   - Automatic Wi-Fi / Hotspot Pi 3B+ discovery
   - Dual streaming engines: **Low-Latency MJPEG** (`:8080/stream.mjpg`) and **Low-Latency H.264 RTSP** (`:8554/cam`)
+  - **GPU-Accelerated Auto-AWB & Borewell Preset (`0%` Pi 3B+ CPU cost):** Cycles between `AWB: AUTO` (500 ms smoothed Gray-World white balance + white LED hotspot glare guard on a 16×16 downsample), `AWB: BOREWELL` (manual preset neutralizing warm IR-less red/orange cast & LED glare), and `AWB: OFF` across MJPEG preview, SBS FPV view, Android 12+ RTSP `RenderEffect`, JPEG snapshots, and H.264 MP4 recordings
   - **Record Video (`.mp4`)** saved to `Movies/PiUsbCamera` and **Capture Snapshot (`.jpg`)** saved to `Pictures/PiUsbCamera`
   - Pinch-to-zoom (`1x–5x`), pan, `90°` rotation, horizontal mirror, Side-by-Side (SBS / FPV goggle) mode, rule-of-thirds grid, timestamp watermark, and remote Pi V4L2 resolution/FPS/brightness/contrast controls.
 

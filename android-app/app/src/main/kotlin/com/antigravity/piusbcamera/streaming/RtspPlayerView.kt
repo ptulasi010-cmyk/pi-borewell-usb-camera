@@ -1,10 +1,10 @@
 package com.antigravity.piusbcamera.streaming
 
 import android.graphics.Bitmap
-import android.os.Handler
-import android.os.HandlerThread
-import android.view.PixelCopy
-import android.view.SurfaceView
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.RenderEffect
+import android.os.Build
+import android.view.TextureView
 import android.view.ViewGroup
 import androidx.annotation.OptIn
 import androidx.compose.runtime.Composable
@@ -22,12 +22,19 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.rtsp.RtspMediaSource
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
+/**
+ * Holds a reference to the active RTSP [TextureView] so we can:
+ * 1. Apply Android 12+ GPU [RenderEffect.createColorFilterEffect] directly to the H.264 video layer
+ *    (unlike SurfaceView, TextureView participates in the View RenderNode GPU shader pipeline).
+ * 2. Sample a tiny 16x16 Bitmap every 500ms for zero-flicker live Auto-AWB in RTSP mode.
+ * 3. Capture full-resolution Bitmaps for JPEG Snapshots and H.264 MP4 Video Recording.
+ */
 class RtspSurfaceGrabber {
     @Volatile
-    var surfaceView: SurfaceView? = null
+    var textureView: TextureView? = null
 
     @Volatile
     var videoWidth: Int = 1280
@@ -35,37 +42,28 @@ class RtspSurfaceGrabber {
     @Volatile
     var videoHeight: Int = 720
 
-    private val copyThread = HandlerThread("rtsp-pixelcopy").apply { start() }
-    private val copyHandler = Handler(copyThread.looper)
-
-    suspend fun captureBitmap(): Bitmap? = suspendCancellableCoroutine { cont ->
-        val sv = surfaceView
-        if (sv == null || sv.width <= 0 || sv.height <= 0 || !sv.holder.surface.isValid) {
-            cont.resume(null)
-            return@suspendCancellableCoroutine
+    suspend fun sampleTinyBitmap16x16(): Bitmap? = withContext(Dispatchers.Main) {
+        val tv = textureView
+        if (tv == null || !tv.isAvailable || tv.width <= 0 || tv.height <= 0) {
+            null
+        } else {
+            runCatching { tv.getBitmap(16, 16) }.getOrNull()
         }
-        val w = videoWidth.coerceAtLeast(320)
-        val h = videoHeight.coerceAtLeast(240)
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        try {
-            PixelCopy.request(
-                sv,
-                bmp,
-                { result ->
-                    if (cont.isActive) {
-                        if (result == PixelCopy.SUCCESS) cont.resume(bmp) else cont.resume(null)
-                    }
-                },
-                copyHandler
-            )
-        } catch (_: Exception) {
-            if (cont.isActive) cont.resume(null)
+    }
+
+    suspend fun captureBitmap(): Bitmap? = withContext(Dispatchers.Main) {
+        val tv = textureView
+        if (tv == null || !tv.isAvailable || tv.width <= 0 || tv.height <= 0) {
+            null
+        } else {
+            val w = videoWidth.coerceAtLeast(320)
+            val h = videoHeight.coerceAtLeast(240)
+            runCatching { tv.getBitmap(w, h) }.getOrNull()
         }
     }
 
     fun release() {
-        surfaceView = null
-        copyThread.quitSafely()
+        textureView = null
     }
 }
 
@@ -74,6 +72,7 @@ class RtspSurfaceGrabber {
 fun RtspPlayerView(
     rtspUrl: String,
     forceTcp: Boolean,
+    colorFilter: ColorMatrixColorFilter?,
     grabber: RtspSurfaceGrabber,
     onVideoSizeChanged: (Int, Int) -> Unit,
     onStateChanged: (isPlaying: Boolean, error: String?) -> Unit,
@@ -125,7 +124,7 @@ fun RtspPlayerView(
         exoPlayer.addListener(listener)
         onDispose {
             exoPlayer.removeListener(listener)
-            grabber.surfaceView = null
+            grabber.textureView = null
             exoPlayer.release()
         }
     }
@@ -143,17 +142,30 @@ fun RtspPlayerView(
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
-            SurfaceView(ctx).apply {
+            TextureView(ctx).apply {
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
-                exoPlayer.setVideoSurfaceView(this)
-                grabber.surfaceView = this
+                exoPlayer.setVideoTextureView(this)
+                grabber.textureView = this
+                applyGpuRenderEffect(this, colorFilter)
             }
         },
-        update = { sv ->
-            grabber.surfaceView = sv
+        update = { tv ->
+            grabber.textureView = tv
+            applyGpuRenderEffect(tv, colorFilter)
         }
     )
+}
+
+private fun applyGpuRenderEffect(view: TextureView, colorFilter: ColorMatrixColorFilter?) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val effect = if (colorFilter != null) {
+            RenderEffect.createColorFilterEffect(colorFilter)
+        } else {
+            null
+        }
+        view.setRenderEffect(effect)
+    }
 }

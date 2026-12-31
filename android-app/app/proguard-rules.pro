@@ -1,0 +1,2 @@
+-keep class com.antigravity.piusbcamera.** { *; }
+-dontwarn androidx.media3.**

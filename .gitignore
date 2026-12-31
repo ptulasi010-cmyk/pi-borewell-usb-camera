@@ -6,9 +6,6 @@ android-app/local.properties
 *.iml
 .idea/
 
-# Packaged binary outputs (published via GitHub Releases)
-dist/*.apk
-
 # Python cache
 __pycache__/
 *.py[cod]

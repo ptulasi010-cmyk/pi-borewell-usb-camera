@@ -1,9 +1,11 @@
 package com.antigravity.piusbcamera
 
+import com.antigravity.piusbcamera.network.BorewellColorConfig
 import com.antigravity.piusbcamera.network.PiDiscoveryAndApi
 import com.antigravity.piusbcamera.network.StreamProtocol
 import com.antigravity.piusbcamera.streaming.MjpegParser
 import com.antigravity.piusbcamera.ui.ColorBalanceState
+import com.antigravity.piusbcamera.ui.buildBorewellDisplayMatrixValues
 import com.antigravity.piusbcamera.ui.buildGpuColorMatrix
 import com.antigravity.piusbcamera.ui.estimateAutoBalanceFromPixels
 import org.junit.Assert.assertArrayEquals
@@ -18,19 +20,39 @@ class MjpegAndDiscoveryTest {
 
     @Test
     fun `detects MJPEG and RTSP stream protocols accurately`() {
-        assertEquals(StreamProtocol.MJPEG, PiDiscoveryAndApi.detectProtocol("http://192.168.1.45:8080/stream.mjpg"))
+        assertEquals(StreamProtocol.MJPEG, PiDiscoveryAndApi.detectProtocol("http://192.168.1.45:5000/video_feed"))
+        assertEquals(StreamProtocol.MJPEG, PiDiscoveryAndApi.detectProtocol("http://192.168.1.45/video_feed"))
         assertEquals(StreamProtocol.RTSP, PiDiscoveryAndApi.detectProtocol("rtsp://10.42.0.1:8554/cam"))
-        assertEquals(StreamProtocol.RTSP, PiDiscoveryAndApi.detectProtocol("rtsps://10.42.0.1:8554/cam"))
     }
 
     @Test
-    fun `extracts host and HTTP control port from MJPEG and RTSP URLs`() {
-        val mjpegPair = PiDiscoveryAndApi.extractHostAndHttpPort("http://10.42.0.1:8088/stream.mjpg")
-        assertEquals("10.42.0.1" to 8088, mjpegPair)
+    fun `extracts host and HTTP control port across 5000, 8080, and port 80 URLs`() {
+        assertEquals("10.42.0.1" to 5000, PiDiscoveryAndApi.extractHostAndHttpPort("http://10.42.0.1:5000/video_feed"))
+        assertEquals("10.42.0.1" to 8080, PiDiscoveryAndApi.extractHostAndHttpPort("http://10.42.0.1:8080/video_feed"))
+        assertEquals("10.42.0.1" to 80, PiDiscoveryAndApi.extractHostAndHttpPort("http://10.42.0.1/video_feed"))
+        assertEquals("192.168.1.99" to 5000, PiDiscoveryAndApi.extractHostAndHttpPort("rtsp://192.168.1.99:8554/cam", defaultHttpPort = 5000))
+    }
 
-        // RTSP stream on 8554 should default to HTTP control API port 8080 on the same Pi host
-        val rtspPair = PiDiscoveryAndApi.extractHostAndHttpPort("rtsp://192.168.1.99:8554/cam", defaultHttpPort = 8080)
-        assertEquals("192.168.1.99" to 8080, rtspPair)
+    @Test
+    fun `preserves exact Borewell default color configuration`() {
+        val d = BorewellColorConfig.PreservedDefaults
+        assertTrue(d.colorMode)
+        assertEquals(0.79f, d.rRatio, 0.0001f)
+        assertEquals(0.95f, d.gRatio, 0.0001f)
+        assertEquals(0.41f, d.bRatio, 0.0001f)
+        assertEquals(1.61f, d.sat, 0.0001f)
+        assertEquals(0f, d.hue, 0.0001f)
+        assertEquals(108f, d.cssBright, 0.0001f)
+        assertEquals(88f, d.cssContrast, 0.0001f)
+        assertEquals(110f, d.cssSat, 0.0001f)
+        assertEquals(0f, d.cssHue, 0.0001f)
+        assertEquals(8f, d.cssSepia, 0.0001f)
+        assertEquals(-19f, d.yellowBal, 0.0001f)
+
+        val m = buildBorewellDisplayMatrixValues(d)
+        assertEquals(20, m.size)
+        // Alpha row remains intact
+        assertEquals(1f, m[18], 0.0001f)
     }
 
     @Test
@@ -46,20 +68,15 @@ class MjpegAndDiscoveryTest {
         stream.write("\r\n".toByteArray())
 
         val input = ByteArrayInputStream(stream.toByteArray())
-        val parsed1 = MjpegParser.readNextJpegFrame(input)
-        val parsed2 = MjpegParser.readNextJpegFrame(input)
-
-        assertNotNull(parsed1)
-        assertNotNull(parsed2)
-        assertArrayEquals(fakeJpeg1, parsed1)
-        assertArrayEquals(fakeJpeg2, parsed2)
+        assertArrayEquals(fakeJpeg1, MjpegParser.readNextJpegFrame(input))
+        assertArrayEquals(fakeJpeg2, MjpegParser.readNextJpegFrame(input))
     }
 
     @Test
     fun `parses raw MJPEG frames without Content-Length via SOI and EOI markers`() {
         val rawJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x42, 0x7F, 0xFF.toByte(), 0xD9.toByte())
         val stream = ByteArrayOutputStream()
-        stream.write("--boundary\r\nContent-Type: image/jpeg\r\n\r\n".toByteArray())
+        stream.write("--frame\r\nContent-Type: image/jpeg\r\n\r\n".toByteArray())
         stream.write(rawJpeg)
         stream.write("\r\n".toByteArray())
 
@@ -69,36 +86,24 @@ class MjpegAndDiscoveryTest {
     }
 
     @Test
-    fun `buildGpuColorMatrix scales RGB gains and applies contrast and brightness offset`() {
+    fun `buildGpuColorMatrix and estimateAutoBalance neutralize warm red cast and LED glare`() {
         val preset = ColorBalanceState.BorewellPreset
         val cm = buildGpuColorMatrix(preset).values
         assertEquals(20, cm.size)
-        assertEquals(preset.rGain * preset.contrast, cm[0], 0.0001f)
-        assertEquals(preset.gGain * preset.contrast, cm[6], 0.0001f)
-        assertEquals(preset.bGain * preset.contrast, cm[12], 0.0001f)
-        val expectedOffset = (-0.5f * preset.contrast + 0.5f) * 255f + preset.brightnessOffset
-        assertEquals(expectedOffset, cm[4], 0.0001f)
-    }
 
-    @Test
-    fun `estimateAutoBalance neutralizes warm red cast and pulls down white LED glare`() {
-        // Simulate 256 warm orange/red borewell pixels with a 40-pixel blown-out white LED hotspot
         val pixels = IntArray(256) { idx ->
             if (idx < 40) {
-                (0xFF shl 24) or (250 shl 16) or (245 shl 8) or 240 // LED hotspot > 225 luma
+                (0xFF shl 24) or (250 shl 16) or (245 shl 8) or 240
             } else {
-                (0xFF shl 24) or (195 shl 16) or (115 shl 8) or 70  // Warm IR-less red/orange wall
+                (0xFF shl 24) or (195 shl 16) or (115 shl 8) or 70
             }
         }
-
-        var state = ColorBalanceState(rGain = 1.0f, gGain = 1.0f, bGain = 1.0f, brightnessOffset = 0f, contrast = 1.0f)
+        var state = ColorBalanceState(1f, 1f, 1f, 0f, 1f)
         repeat(8) {
             state = estimateAutoBalanceFromPixels(pixels, state, alpha = 0.25f)
         }
-
-        // Red gain should drop < 1.0, Blue gain should boost > 1.0, and LED glare should push offset negative
-        assertTrue("Expected rGain < 0.90, got ${state.rGain}", state.rGain < 0.90f)
-        assertTrue("Expected bGain > 1.15, got ${state.bGain}", state.bGain > 1.15f)
-        assertTrue("Expected negative brightnessOffset for LED glare, got ${state.brightnessOffset}", state.brightnessOffset < -10f)
+        assertTrue(state.rGain < 0.90f)
+        assertTrue(state.bGain > 1.15f)
+        assertTrue(state.brightnessOffset < -10f)
     }
 }

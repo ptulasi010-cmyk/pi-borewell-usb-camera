@@ -86,15 +86,17 @@ object MediaStoreHelper {
         context: Context,
         bitmap: Bitmap,
         includeTimestamp: Boolean,
-        colorFilter: ColorMatrixColorFilter? = null
+        colorFilter: ColorMatrixColorFilter? = null,
+        hudLabel: String = "Borewell Cam"
     ): CapturedMediaItem? = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = "IMG_${stamp}.jpg"
+        val fileName = "borewell_snap_${stamp}.jpg"
         val finalBitmap = processFrameForOutput(
             source = bitmap,
             colorFilter = colorFilter,
-            includeTimestamp = includeTimestamp
+            includeTimestamp = includeTimestamp,
+            label = hudLabel
         )
 
         val values = ContentValues().apply {
@@ -245,7 +247,8 @@ class FrameMp4Recorder(
     rawHeight: Int,
     private val fps: Int = 30,
     private val includeTimestamp: Boolean = true,
-    private val colorFilterProvider: () -> ColorMatrixColorFilter? = { null }
+    private val colorFilterProvider: () -> ColorMatrixColorFilter? = { null },
+    private val hudLabelProvider: () -> String = { "Borewell Cam" }
 ) {
     // H.264 hardware encoders require even dimensions
     val width: Int = (rawWidth.coerceIn(320, 1920) / 2) * 2
@@ -296,7 +299,7 @@ class FrameMp4Recorder(
                 canvas.drawColor(Color.BLACK)
                 canvas.drawBitmap(bitmap, null, dstRect, paint)
                 if (includeTimestamp) {
-                    MediaStoreHelper.drawTimestampWatermark(canvas, width, height, "Pi 3B+ USB Cam")
+                    MediaStoreHelper.drawTimestampWatermark(canvas, width, height, hudLabelProvider())
                 }
                 surface.unlockCanvasAndPost(canvas)
                 drainEncoder(endOfStream = false)

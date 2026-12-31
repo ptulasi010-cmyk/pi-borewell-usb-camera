@@ -1,6 +1,7 @@
 package com.antigravity.piusbcamera.ui
 
 import android.content.Intent
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -15,6 +16,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -31,34 +33,41 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.GridOn
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -68,13 +77,15 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,24 +99,31 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.antigravity.piusbcamera.media.CapturedMediaItem
+import com.antigravity.piusbcamera.network.BorewellColorConfig
 import com.antigravity.piusbcamera.network.PiDevice
 import com.antigravity.piusbcamera.network.StreamProtocol
 import com.antigravity.piusbcamera.streaming.RtspPlayerView
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val BgDeep = Color(0xFF070B12)
-private val PanelDark = Color(0xDD101724)
+private val BgDeep = Color(0xFF000000)
+private val DrawerBg = Color(0xF5121216)
+private val PanelDark = Color(0xD9101724)
+private val AccentCyan = Color(0xFF00E5FF)
 private val AccentTeal = Color(0xFF22E6C3)
-private val RecRed = Color(0xFFFF3B5C)
+private val DepthGold = Color(0xFFFFD54F)
+private val RecRed = Color(0xFFE53935)
+private val SnapBlue = Color(0xFF039BE5)
 private val MutedText = Color(0xFF94A3B8)
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -113,10 +131,13 @@ private val MutedText = Color(0xFF94A3B8)
 fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
 
     var showConnectSheet by remember { mutableStateOf(false) }
-    var showPiConfigSheet by remember { mutableStateOf(false) }
     var showGallerySheet by remember { mutableStateOf(false) }
+    var pendingPowerAction by remember { mutableStateOf<String?>(null) }
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
@@ -127,78 +148,115 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
         viewModel.clearMessage()
     }
 
-    Scaffold(
-        containerColor = BgDeep,
-        snackbarHost = { SnackbarHost(snackbarHostState) }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(BgDeep)
-                .padding(innerPadding)
-        ) {
-            // 1. Live Video Viewport (GPU ColorMatrix AWB + pinch-zoom, pan, rotation, mirror, SBS FPV)
-            VideoViewport(
-                state = state,
-                viewModel = viewModel,
-                zoomScale = zoomScale,
-                panOffset = panOffset,
-                onTransform = { zoomDelta, pan ->
-                    val newZoom = (zoomScale * zoomDelta).coerceIn(1f, 5f)
-                    zoomScale = newZoom
-                    panOffset = if (newZoom <= 1.01f) Offset.Zero else (panOffset + pan)
-                },
-                onResetZoom = {
-                    zoomScale = 1f
-                    panOffset = Offset.Zero
-                },
-                onOpenConnect = { showConnectSheet = true }
-            )
+    // Prompt user when a Pi-side SD recording finishes and is ready to download
+    LaunchedEffect(state.piSdRecordingDownloadUrl) {
+        val dlUrl = state.piSdRecordingDownloadUrl ?: return@LaunchedEffect
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(dlUrl)))
+        }
+        viewModel.clearPiSdDownloadUrl()
+    }
 
-            // 2. Shutter Flash Feedback
-            AnimatedVisibility(
-                visible = state.shutterFlash,
-                enter = fadeIn(),
-                exit = fadeOut()
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = zoomScale <= 1.02f,
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerContainerColor = DrawerBg,
+                modifier = Modifier.width(316.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.White.copy(alpha = 0.72f))
+                BorewellControlsDrawer(
+                    state = state,
+                    onClose = { scope.launch { drawerState.close() } },
+                    onOpenConnect = {
+                        scope.launch { drawerState.close() }
+                        showConnectSheet = true
+                    },
+                    onAdjustDepth = viewModel::adjustBorewellDepth,
+                    onToggleColorBw = viewModel::toggleBorewellColorBw,
+                    onSelectFilterMode = viewModel::setColorMode,
+                    onUpdateColorCfg = { cfg -> viewModel.updateBorewellColorConfig(cfg, syncToPi = true) },
+                    onResetPreservedDefaults = viewModel::resetPreservedBorewellColor,
+                    onTogglePiSdRec = viewModel::toggleAlsoRecordOnPiSd,
+                    onRequestPowerAction = { action -> pendingPowerAction = action }
                 )
             }
-
-            // 3. Top Telemetry & Status HUD Bar
-            TopTelemetryHud(
-                state = state,
-                zoomScale = zoomScale,
-                onOpenConnect = { showConnectSheet = true },
+        }
+    ) {
+        Scaffold(
+            containerColor = BgDeep,
+            snackbarHost = { SnackbarHost(snackbarHostState) }
+        ) { innerPadding ->
+            Box(
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-            )
+                    .fillMaxSize()
+                    .background(BgDeep)
+                    .padding(innerPadding)
+            ) {
+                // 1. Live Video Viewport (GPU Borewell Display Filter / Auto-AWB + Zoom/Pan/Rotate/SBS)
+                VideoViewport(
+                    state = state,
+                    viewModel = viewModel,
+                    zoomScale = zoomScale,
+                    panOffset = panOffset,
+                    onTransform = { zoomDelta, pan ->
+                        val newZoom = (zoomScale * zoomDelta).coerceIn(1f, 5f)
+                        zoomScale = newZoom
+                        panOffset = if (newZoom <= 1.01f) Offset.Zero else (panOffset + pan)
+                    },
+                    onResetZoom = {
+                        zoomScale = 1f
+                        panOffset = Offset.Zero
+                    },
+                    onOpenConnect = { showConnectSheet = true }
+                )
 
-            // 4. Bottom Pro Camera Controls & Action Dock
-            BottomControlDock(
-                state = state,
-                onOpenConnect = { showConnectSheet = true },
-                onSnapshot = { viewModel.captureSnapshot() },
-                onToggleRecord = { viewModel.toggleRecording() },
-                onOpenPiSettings = { showPiConfigSheet = true },
-                onOpenGallery = {
-                    viewModel.refreshGallery()
-                    showGallerySheet = true
-                },
-                onCycleAwb = { viewModel.cycleColorMode() },
-                onRotate = { viewModel.rotate90() },
-                onMirror = { viewModel.toggleMirror() },
-                onSbs = { viewModel.toggleSbsMode() },
-                onGrid = { viewModel.toggleGrid() },
-                onTimestamp = { viewModel.toggleTimestampHud() },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-            )
+                // 2. Snapshot Shutter Flash
+                AnimatedVisibility(
+                    visible = state.shutterFlash,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.White.copy(alpha = 0.72f))
+                    )
+                }
+
+                // 3. Top Borewell Bar: [☰ Drawer Button] + [Status Pill] + [Gold 0.0 ft Depth Badge]
+                TopBorewellHud(
+                    state = state,
+                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                    onOpenConnect = { showConnectSheet = true },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                )
+
+                // 4. Bottom Action Dock (RECORD + SNAP + Quick Filter/Viewport Tools)
+                BottomBorewellDock(
+                    state = state,
+                    onOpenConnect = { showConnectSheet = true },
+                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                    onSnapshot = viewModel::captureSnapshot,
+                    onToggleRecord = viewModel::toggleRecording,
+                    onOpenGallery = {
+                        viewModel.refreshGallery()
+                        showGallerySheet = true
+                    },
+                    onCycleFilter = viewModel::cycleColorMode,
+                    onToggleColorBw = viewModel::toggleBorewellColorBw,
+                    onRotate = viewModel::rotate90,
+                    onMirror = viewModel::toggleMirror,
+                    onSbs = viewModel::toggleSbsMode,
+                    onGrid = viewModel::toggleGrid,
+                    onTimestamp = viewModel::toggleTimestampHud,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                )
+            }
         }
     }
 
@@ -210,6 +268,7 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
             ConnectToPiSheet(
                 state = state,
                 onUrlChange = viewModel::updateUrlInput,
+                onPortPreset = viewModel::selectPortPreset,
                 onProtocolPreset = viewModel::selectProtocolPreset,
                 onToggleRtspTcp = viewModel::toggleRtspTcp,
                 onScanLan = { viewModel.scanForPiDevices(autoConnectFirst = false) },
@@ -229,22 +288,6 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
         }
     }
 
-    if (showPiConfigSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showPiConfigSheet = false },
-            containerColor = Color(0xFF111826)
-        ) {
-            PiRemoteConfigSheet(
-                state = state,
-                onSelectColorMode = viewModel::setColorMode,
-                onApply = { w, h, fps, br, ct ->
-                    viewModel.applyRemotePiSettings(w, h, fps, br, ct)
-                    showPiConfigSheet = false
-                }
-            )
-        }
-    }
-
     if (showGallerySheet) {
         ModalBottomSheet(
             onDismissRequest = { showGallerySheet = false },
@@ -252,6 +295,462 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
         ) {
             CapturedGallerySheet(items = state.capturedMedia)
         }
+    }
+
+    pendingPowerAction?.let { action ->
+        AlertDialog(
+            onDismissRequest = { pendingPowerAction = null },
+            title = { Text("Confirm Raspberry Pi ${action.replaceFirstChar { it.uppercase() }}") },
+            text = {
+                Text("Are you sure you want to $action the Raspberry Pi 3B+ Borewell camera unit?")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.sendPiPowerAction(action)
+                        pendingPowerAction = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (action == "shutdown") Color(0xFFC62828) else Color(0xFFEF6C00)
+                    )
+                ) {
+                    Text(action.uppercase(), color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPowerAction = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun TopBorewellHud(
+    state: CameraUiState,
+    onOpenDrawer: () -> Unit,
+    onOpenConnect: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var showMetricInBadge by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Left: Circular ☰ Borewell Controls Menu Button + Connection Status Pill
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Surface(
+                color = Color(0xBF141414),
+                shape = CircleShape,
+                modifier = Modifier
+                    .size(42.dp)
+                    .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                    .clip(CircleShape)
+                    .clickable { onOpenDrawer() }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Menu, contentDescription = "Borewell Controls", tint = Color.White)
+                }
+            }
+
+            Surface(
+                color = PanelDark,
+                shape = RoundedCornerShape(50),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable { onOpenConnect() }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                ) {
+                    val dotColor = when (state.status) {
+                        ConnectionStatus.LIVE -> AccentTeal
+                        ConnectionStatus.WAITING_FOR_CAMERA -> DepthGold
+                        ConnectionStatus.CONNECTING -> DepthGold
+                        ConnectionStatus.ERROR -> RecRed
+                        ConnectionStatus.DISCONNECTED -> MutedText
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(dotColor)
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    val label = when (state.status) {
+                        ConnectionStatus.LIVE -> {
+                            val fpsStr = String.format(Locale.US, "%.1f FPS", state.liveFps)
+                            "LIVE • $fpsStr"
+                        }
+                        ConnectionStatus.WAITING_FOR_CAMERA -> "NO USB CAMERA"
+                        ConnectionStatus.CONNECTING -> "CONNECTING..."
+                        ConnectionStatus.ERROR -> "OFFLINE"
+                        ConnectionStatus.DISCONNECTED -> "CONNECT PI"
+                    }
+                    Text(label, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // Right: Recording Timer + Preserved Gold Depth Badge (0.0 ft)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (state.isRecording) {
+                Surface(color = RecRed, shape = RoundedCornerShape(50)) {
+                    val mins = state.recordingElapsedSec / 60
+                    val secs = state.recordingElapsedSec % 60
+                    Text(
+                        text = String.format(Locale.US, "● %02d:%02d", mins, secs),
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+
+            val depthFt = state.telemetry?.depthFt ?: 0.0
+            val depthM = state.telemetry?.depthM ?: 0.0
+            val badgeText = if (showMetricInBadge) {
+                String.format(Locale.US, "%.1f ft (%.2f m)", depthFt, depthM)
+            } else {
+                String.format(Locale.US, "%.1f ft", depthFt)
+            }
+
+            Surface(
+                color = Color(0xB8000000),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier
+                    .border(1.5.dp, DepthGold, RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable { showMetricInBadge = !showMetricInBadge }
+            ) {
+                Text(
+                    text = badgeText,
+                    color = DepthGold,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BorewellControlsDrawer(
+    state: CameraUiState,
+    onClose: () -> Unit,
+    onOpenConnect: () -> Unit,
+    onAdjustDepth: (String, Float) -> Unit,
+    onToggleColorBw: () -> Unit,
+    onSelectFilterMode: (ColorCorrectionMode) -> Unit,
+    onUpdateColorCfg: (BorewellColorConfig) -> Unit,
+    onResetPreservedDefaults: () -> Unit,
+    onTogglePiSdRec: (Boolean) -> Unit,
+    onRequestPowerAction: (String) -> Unit
+) {
+    var showSliders by remember { mutableStateOf(false) }
+    val cfg = state.borewellColor
+    val t = state.telemetry
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp)
+    ) {
+        // Header
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Borewell Controls", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            IconButton(onClick = onClose) {
+                Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+            }
+        }
+        HorizontalDivider(color = Color(0xFF333333))
+
+        // 1. Live Optical-Flow Telemetry 2x2 Grid
+        DrawerSectionTitle("LIVE TELEMETRY")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            TelemetryMiniCard(
+                label = "Depth (m)",
+                value = String.format(Locale.US, "%.2f m", t?.depthM ?: 0.0),
+                sub = t?.let { String.format(Locale.US, "±10%%: %.1f–%.1fm", it.minDepthM, it.maxDepthM) },
+                modifier = Modifier.weight(1f)
+            )
+            TelemetryMiniCard(
+                label = "Speed",
+                value = String.format(Locale.US, "%.3f m/s", t?.velocityMps ?: 0.0),
+                sub = String.format(Locale.US, "%.1f ft", t?.depthFt ?: 0.0),
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            TelemetryMiniCard(
+                label = "CPU Temp",
+                value = t?.cpuTempC?.let { String.format(Locale.US, "%.1f °C", it) } ?: "-- °C",
+                sub = "Pi 3B+ SoC",
+                modifier = Modifier.weight(1f)
+            )
+            TelemetryMiniCard(
+                label = "FPS / Pts",
+                value = if (t != null) {
+                    String.format(Locale.US, "%.1f | %d", t.fpsActual, t.trackedPoints)
+                } else {
+                    String.format(Locale.US, "%.1f | --", state.liveFps)
+                },
+                sub = "Optical Flow",
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Text(
+            text = t?.statusText ?: "Tap Pi Connection to scan ports 5000 / 8080 / 80",
+            color = Color(0xFF80E27E),
+            fontSize = 11.5.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp)
+                .clickable { onOpenConnect() }
+        )
+
+        // 2. Manual Depth Adjustment (-10 ft, -1 ft, +1 ft, +10 ft, Reset)
+        DrawerSectionTitle("MANUAL DEPTH")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            DrawerActionBtn("-10 ft", Modifier.weight(1f)) { onAdjustDepth("delta", -10f) }
+            DrawerActionBtn("-1 ft", Modifier.weight(1f)) { onAdjustDepth("delta", -1f) }
+            DrawerActionBtn("+1 ft", Modifier.weight(1f)) { onAdjustDepth("delta", 1f) }
+            DrawerActionBtn("+10 ft", Modifier.weight(1f)) { onAdjustDepth("delta", 10f) }
+        }
+        Spacer(Modifier.height(6.dp))
+        DrawerActionBtn("Reset Depth to 0.0 ft", Modifier.fillMaxWidth()) {
+            onAdjustDepth("reset", 0f)
+        }
+
+        // 3. Color & Image (Preserved Color/B&W + Backend Ratios + GPU Display Filters)
+        DrawerSectionTitle("COLOR & IMAGE")
+        Button(
+            onClick = onToggleColorBw,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (cfg.colorMode) Color(0xFF2E7D32) else Color(0xFF546E7A)
+            ),
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                if (cfg.colorMode) "● Color Mode" else "○ B&W Mode",
+                color = Color.White,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            ColorCorrectionMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = state.colorMode == mode,
+                    onClick = { onSelectFilterMode(mode) },
+                    label = { Text(mode.chipLabel, fontSize = 11.sp) }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+        Button(
+            onClick = { showSliders = !showSliders },
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF37474F)),
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(if (showSliders) "Hide Color Sliders" else "Show Preserved Sliders", color = Color.White)
+        }
+
+        if (showSliders) {
+            Spacer(Modifier.height(6.dp))
+            Surface(
+                color = Color(0xFF16161A),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Color(0xFF2C2C34), RoundedCornerShape(8.dp))
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Text("COLOR MATRIX (PI BACKEND)", color = MutedText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    ColorSliderRow("Red Ratio", cfg.rRatio, 0.2f..2.0f, "%.2f") {
+                        onUpdateColorCfg(cfg.copy(rRatio = it))
+                    }
+                    ColorSliderRow("Green Ratio", cfg.gRatio, 0.2f..2.0f, "%.2f") {
+                        onUpdateColorCfg(cfg.copy(gRatio = it))
+                    }
+                    ColorSliderRow("Blue Ratio", cfg.bRatio, 0.2f..2.0f, "%.2f") {
+                        onUpdateColorCfg(cfg.copy(bRatio = it))
+                    }
+                    ColorSliderRow("HSV Saturation", cfg.sat, 0.0f..3.0f, "%.2f") {
+                        onUpdateColorCfg(cfg.copy(sat = it))
+                    }
+                    ColorSliderRow("HSV Hue", cfg.hue, -90f..90f, "%.0f") {
+                        onUpdateColorCfg(cfg.copy(hue = it))
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text("DISPLAY FILTERS (ANDROID GPU)", color = MutedText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    ColorSliderRow("Brightness (%)", cfg.cssBright, 50f..200f, "%.0f%%") {
+                        onUpdateColorCfg(cfg.copy(cssBright = it))
+                    }
+                    ColorSliderRow("Contrast (%)", cfg.cssContrast, 50f..200f, "%.0f%%") {
+                        onUpdateColorCfg(cfg.copy(cssContrast = it))
+                    }
+                    ColorSliderRow("Display Sat (%)", cfg.cssSat, 0f..200f, "%.0f%%") {
+                        onUpdateColorCfg(cfg.copy(cssSat = it))
+                    }
+                    ColorSliderRow("Display Hue (°)", cfg.cssHue, -180f..180f, "%.0f°") {
+                        onUpdateColorCfg(cfg.copy(cssHue = it))
+                    }
+                    ColorSliderRow("Sepia (%)", cfg.cssSepia, 0f..100f, "%.0f%%") {
+                        onUpdateColorCfg(cfg.copy(cssSepia = it))
+                    }
+                    ColorSliderRow("Yellow Balance", cfg.yellowBal, -100f..100f, "%.0f") {
+                        onUpdateColorCfg(cfg.copy(yellowBal = it))
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = onResetPreservedDefaults,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Reset Preserved Defaults", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        // 4. Recording Options & Pi Connection
+        DrawerSectionTitle("RECORDING & PI LINK")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Also Record on Pi SD (/home/pi/captures)", color = Color.LightGray, fontSize = 12.sp)
+            Switch(checked = state.alsoRecordOnPiSd, onCheckedChange = onTogglePiSdRec)
+        }
+        Spacer(Modifier.height(6.dp))
+        DrawerActionBtn("Pi Wi-Fi / Multi-Port Setup (5000 / 8080 / 80)", Modifier.fillMaxWidth()) {
+            onOpenConnect()
+        }
+
+        // 5. Raspberry Pi System Power (/system)
+        DrawerSectionTitle("RASPBERRY PI SYSTEM")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = { onRequestPowerAction("reboot") },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF6C00)),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Reboot", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+            Button(
+                onClick = { onRequestPowerAction("shutdown") },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Shutdown", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun DrawerSectionTitle(text: String) {
+    Text(
+        text = text,
+        color = Color(0xFF999999),
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 1.sp,
+        modifier = Modifier.padding(top = 14.dp, bottom = 6.dp)
+    )
+}
+
+@Composable
+private fun TelemetryMiniCard(
+    label: String,
+    value: String,
+    sub: String?,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = Color(0xFF222226),
+        shape = RoundedCornerShape(8.dp),
+        modifier = modifier.border(1.dp, Color(0xFF333338), RoundedCornerShape(8.dp))
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(vertical = 7.dp, horizontal = 6.dp)
+        ) {
+            Text(label, color = Color(0xFFAAAAAA), fontSize = 10.5.sp)
+            Text(value, color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+            if (sub != null) {
+                Text(sub, color = Color(0xFF777777), fontSize = 9.5.sp, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerActionBtn(label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Button(
+        onClick = onClick,
+        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E3440)),
+        shape = RoundedCornerShape(8.dp),
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+        modifier = modifier
+    ) {
+        Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+    }
+}
+
+@Composable
+private fun ColorSliderRow(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    fmt: String,
+    onValueChange: (Float) -> Unit
+) {
+    Column(modifier = Modifier.padding(top = 4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(label, color = Color(0xFFCCCCCC), fontSize = 11.5.sp)
+            Text(String.format(Locale.US, fmt, value), color = AccentCyan, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+        }
+        Slider(
+            value = value.coerceIn(range.start, range.endInclusive),
+            onValueChange = onValueChange,
+            valueRange = range,
+            modifier = Modifier.height(28.dp)
+        )
     }
 }
 
@@ -265,12 +764,11 @@ private fun VideoViewport(
     onResetZoom: () -> Unit,
     onOpenConnect: () -> Unit
 ) {
-    // GPU-accelerated Compose ColorFilter & Android 12+ RenderEffect filter (0% Pi 3B+ CPU cost)
-    val activeComposeColorFilter = remember(state.colorMode, state.colorBalance) {
-        buildComposeColorFilter(state.colorMode, state.colorBalance)
+    val activeComposeColorFilter = remember(state.colorMode, state.colorBalance, state.borewellColor) {
+        buildComposeColorFilter(state.colorMode, state.colorBalance, state.borewellColor)
     }
-    val activeAndroidColorFilter = remember(state.colorMode, state.colorBalance) {
-        buildAndroidColorMatrixFilter(state.colorMode, state.colorBalance)
+    val activeAndroidColorFilter = remember(state.colorMode, state.colorBalance, state.borewellColor) {
+        buildAndroidColorMatrixFilter(state.colorMode, state.colorBalance, state.borewellColor)
     }
 
     Box(
@@ -304,19 +802,21 @@ private fun VideoViewport(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(28.dp)
                 ) {
-                    CircularProgressIndicator(color = AccentTeal)
+                    CircularProgressIndicator(color = DepthGold)
                     Spacer(Modifier.height(16.dp))
                     Text(
-                        "Pi 3B+ Connected — Waiting for USB Camera",
+                        "Pi 3B+ Connected — Waiting for MacroSilicon / USB Camera",
                         color = Color.White,
                         fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "Plug your USB/UVC camera into the Raspberry Pi 3B+. Live streaming will start automatically as soon as it is detected.",
+                        "Check MacroSilicon USB capture card & camera power. Live streaming will start automatically as soon as video signal arrives.",
                         color = MutedText,
-                        fontSize = 13.sp
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center
                     )
                 }
             }
@@ -325,7 +825,7 @@ private fun VideoViewport(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = AccentTeal)
                     Spacer(Modifier.height(14.dp))
-                    Text("Connecting to Raspberry Pi 3B+...", color = Color.White, fontSize = 15.sp)
+                    Text("Connecting to Borewell Pi 3B+ (probing ports 5000 / 8080 / 80)...", color = Color.White, fontSize = 14.sp)
                     Text(state.streamUrl, color = MutedText, fontSize = 12.sp)
                 }
             }
@@ -341,7 +841,6 @@ private fun VideoViewport(
 
             else -> {
                 if (state.sbsFpvMode && state.protocol == StreamProtocol.MJPEG && state.currentBitmap != null) {
-                    // Side-by-Side (SBS) dual-eye mode for FPV / VR headsets with GPU AWB ColorFilter
                     Row(modifier = Modifier.fillMaxSize()) {
                         Image(
                             bitmap = state.currentBitmap.asImageBitmap(),
@@ -369,7 +868,7 @@ private fun VideoViewport(
                     if (bmp != null) {
                         Image(
                             bitmap = bmp.asImageBitmap(),
-                            contentDescription = "Live Borewell / Pi 3B+ Stream",
+                            contentDescription = "Live Borewell Stream",
                             colorFilter = activeComposeColorFilter,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
@@ -407,22 +906,19 @@ private fun VideoViewport(
             }
         }
 
-        // Live Timestamp + Active GPU AWB Gain HUD Overlay
+        // Live Timestamp + Borewell Depth + Speed HUD Overlay
         if (state.showTimestampHud && state.status == ConnectionStatus.LIVE) {
-            val awbBadge = when (state.colorMode) {
-                ColorCorrectionMode.AUTO -> {
-                    val cb = state.colorBalance
-                    String.format(Locale.US, "AWB[R%.2f G%.2f B%.2f E%+.0f]", cb.rGain, cb.gGain, cb.bGain, cb.brightnessOffset)
-                }
-                ColorCorrectionMode.BOREWELL_PRESET -> "BOREWELL PRESET"
-                ColorCorrectionMode.OFF -> null
+            val t = state.telemetry
+            val depthSummary = if (t != null) {
+                String.format(Locale.US, "Depth %.1f ft (%.2f m) • %.3f m/s", t.depthFt, t.depthM, t.velocityMps)
+            } else {
+                "Borewell Cam"
             }
             LiveClockOverlay(
-                cameraLabel = state.telemetry?.cameraName ?: "Pi 3B+ USB Cam",
-                awbBadge = awbBadge,
+                infoLabel = depthSummary,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .padding(start = 16.dp, bottom = 148.dp)
+                    .padding(start = 16.dp, bottom = 152.dp)
             )
         }
     }
@@ -430,8 +926,7 @@ private fun VideoViewport(
 
 @Composable
 private fun LiveClockOverlay(
-    cameraLabel: String,
-    awbBadge: String?,
+    infoLabel: String,
     modifier: Modifier = Modifier
 ) {
     var clockText by remember { mutableStateOf("") }
@@ -444,13 +939,12 @@ private fun LiveClockOverlay(
     }
     Surface(
         modifier = modifier,
-        color = Color.Black.copy(alpha = 0.55f),
+        color = Color.Black.copy(alpha = 0.6f),
         shape = RoundedCornerShape(6.dp)
     ) {
-        val suffix = if (awbBadge != null) "  •  $awbBadge" else ""
         Text(
-            text = "$clockText  •  $cameraLabel$suffix",
-            color = Color.White.copy(alpha = 0.9f),
+            text = "$clockText  •  $infoLabel",
+            color = Color.White.copy(alpha = 0.92f),
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -459,100 +953,15 @@ private fun LiveClockOverlay(
 }
 
 @Composable
-private fun TopTelemetryHud(
-    state: CameraUiState,
-    zoomScale: Float,
-    onOpenConnect: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        // Connection Status Pill
-        Surface(
-            color = PanelDark,
-            shape = RoundedCornerShape(50),
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .clickable { onOpenConnect() }
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-            ) {
-                val dotColor = when (state.status) {
-                    ConnectionStatus.LIVE -> AccentTeal
-                    ConnectionStatus.WAITING_FOR_CAMERA -> Color(0xFFFFC107)
-                    ConnectionStatus.CONNECTING -> Color(0xFFFFC107)
-                    ConnectionStatus.ERROR -> RecRed
-                    ConnectionStatus.DISCONNECTED -> MutedText
-                }
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(dotColor)
-                )
-                Spacer(Modifier.width(8.dp))
-                val label = when (state.status) {
-                    ConnectionStatus.LIVE -> "LIVE • ${state.protocol.name}"
-                    ConnectionStatus.WAITING_FOR_CAMERA -> "WAITING FOR USB CAMERA"
-                    ConnectionStatus.CONNECTING -> "CONNECTING..."
-                    ConnectionStatus.ERROR -> "STREAM ERROR"
-                    ConnectionStatus.DISCONNECTED -> "TAP TO CONNECT PI 3B+"
-                }
-                Text(label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            }
-        }
-
-        // Right-side Metrics & REC Timer
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (state.isRecording) {
-                Surface(color = RecRed, shape = RoundedCornerShape(50)) {
-                    val mins = state.recordingElapsedSec / 60
-                    val secs = state.recordingElapsedSec % 60
-                    Text(
-                        text = String.format(Locale.US, "● REC %02d:%02d", mins, secs),
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
-                }
-            }
-
-            if (state.status == ConnectionStatus.LIVE) {
-                Surface(color = PanelDark, shape = RoundedCornerShape(50)) {
-                    val fpsStr = String.format(Locale.US, "%.1f FPS", state.liveFps)
-                    val tempStr = state.telemetry?.cpuTempC?.let { String.format(Locale.US, " • %.1f°C", it) } ?: ""
-                    val zoomStr = if (zoomScale > 1.05f) String.format(Locale.US, " • %.1fx", zoomScale) else ""
-                    Text(
-                        text = "${state.videoWidth}×${state.videoHeight} • $fpsStr$tempStr$zoomStr",
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun BottomControlDock(
+private fun BottomBorewellDock(
     state: CameraUiState,
     onOpenConnect: () -> Unit,
+    onOpenDrawer: () -> Unit,
     onSnapshot: () -> Unit,
     onToggleRecord: () -> Unit,
-    onOpenPiSettings: () -> Unit,
     onOpenGallery: () -> Unit,
-    onCycleAwb: () -> Unit,
+    onCycleFilter: () -> Unit,
+    onToggleColorBw: () -> Unit,
     onRotate: () -> Unit,
     onMirror: () -> Unit,
     onSbs: () -> Unit,
@@ -568,7 +977,7 @@ private fun BottomControlDock(
         shape = RoundedCornerShape(22.dp)
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-            // Quick Viewport Tool Strip (GPU AWB, Rotate, Mirror, SBS FPV, Grid, Timestamp)
+            // Quick Filter & Viewport Strip
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -579,7 +988,12 @@ private fun BottomControlDock(
                     label = state.colorMode.chipLabel,
                     icon = Icons.Default.AutoFixHigh,
                     selected = state.colorMode != ColorCorrectionMode.OFF,
-                    onClick = onCycleAwb
+                    onClick = onCycleFilter
+                )
+                FilterChip(
+                    selected = state.borewellColor.colorMode,
+                    onClick = onToggleColorBw,
+                    label = { Text(if (state.borewellColor.colorMode) "● Color" else "○ B&W", fontSize = 11.sp) }
                 )
                 MiniToggleChip(
                     label = "Rotate ${state.rotationDeg}°",
@@ -590,18 +1004,17 @@ private fun BottomControlDock(
                 MiniToggleChip("Mirror", Icons.Default.Flip, state.mirrorHorizontal, onMirror)
                 MiniToggleChip("SBS / FPV", Icons.Default.ViewColumn, state.sbsFpvMode, onSbs)
                 MiniToggleChip("Grid", Icons.Default.GridOn, state.showGrid, onGrid)
-                MiniToggleChip("Timestamp", Icons.Default.AccessTime, state.showTimestampHud, onTimestamp)
+                MiniToggleChip("HUD", Icons.Default.AccessTime, state.showTimestampHud, onTimestamp)
             }
 
             Spacer(Modifier.height(10.dp))
 
-            // Primary Camera Action Row
+            // Primary Action Row (Pi Link, Controls Drawer, Red RECORD Circle, Blue SNAP Circle, Gallery)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // 1. Connect / Discover Pi 3B+
                 DockIconAction(
                     icon = Icons.Default.Wifi,
                     label = "Pi Link",
@@ -609,51 +1022,60 @@ private fun BottomControlDock(
                     onClick = onOpenConnect
                 )
 
-                // 2. Remote Pi 3B+ V4L2 Camera & GPU AWB Controls
                 DockIconAction(
-                    icon = Icons.Default.Settings,
-                    label = "Pi Cam",
+                    icon = Icons.Default.Menu,
+                    label = "Controls",
                     active = false,
-                    onClick = onOpenPiSettings
+                    onClick = onOpenDrawer
                 )
 
-                // 3. Record Video (H.264 MP4) Main Shutter
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(62.dp)
-                        .clip(CircleShape)
-                        .border(3.dp, if (state.isRecording) RecRed else Color.White, CircleShape)
-                        .background(if (state.isRecording) RecRed.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f))
-                        .clickable { onToggleRecord() }
-                ) {
-                    Icon(
-                        imageVector = if (state.isRecording) Icons.Default.Stop else Icons.Default.Videocam,
-                        contentDescription = if (state.isRecording) "Stop Recording" else "Record MP4 Video",
-                        tint = if (state.isRecording) RecRed else Color.White,
-                        modifier = Modifier.size(28.dp)
+                // Preserved Red RECORD Button
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(60.dp)
+                            .clip(CircleShape)
+                            .background(if (state.isRecording) Color(0xFFB71C1C) else RecRed)
+                            .border(3.dp, if (state.isRecording) Color(0xFFFF8A80) else Color.White.copy(alpha = 0.88f), CircleShape)
+                            .clickable { onToggleRecord() }
+                    ) {
+                        Icon(
+                            imageVector = if (state.isRecording) Icons.Default.Stop else Icons.Default.Videocam,
+                            contentDescription = "Record Video",
+                            tint = Color.White,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+                    Text(
+                        if (state.isRecording) "STOP" else "RECORD",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
                     )
                 }
 
-                // 4. Capture Snapshot (JPEG)
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(52.dp)
-                        .clip(CircleShape)
-                        .background(AccentTeal.copy(alpha = 0.18f))
-                        .border(1.5.dp, AccentTeal, CircleShape)
-                        .clickable { onSnapshot() }
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.CameraAlt,
-                        contentDescription = "Capture Snapshot",
-                        tint = AccentTeal,
-                        modifier = Modifier.size(24.dp)
-                    )
+                // Preserved Blue SNAP Button (#039BE5)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(SnapBlue)
+                            .border(2.5.dp, Color.White.copy(alpha = 0.88f), CircleShape)
+                            .clickable { onSnapshot() }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CameraAlt,
+                            contentDescription = "Capture Snapshot",
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                    Text("SNAP", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 }
 
-                // 5. Captured Gallery (Photos & MP4s)
                 DockIconAction(
                     icon = Icons.Default.PhotoLibrary,
                     label = "Gallery (${state.capturedMedia.size})",
@@ -725,21 +1147,22 @@ private fun EmptyConnectionPrompt(onOpenConnect: () -> Unit, isScanning: Boolean
             Icon(
                 imageVector = Icons.Default.Videocam,
                 contentDescription = null,
-                tint = AccentTeal,
+                tint = DepthGold,
                 modifier = Modifier.size(44.dp)
             )
             Spacer(Modifier.height(12.dp))
             Text(
-                text = "Pi 3B+ Wireless USB Camera",
+                text = "Pi 3B+ Borewell Wireless Camera",
                 color = Color.White,
                 fontSize = 19.sp,
                 fontWeight = FontWeight.Bold
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "Plug your USB/UVC probe or webcam into the Raspberry Pi 3B+, connect over Wi-Fi or Pi Hotspot, and stream live low-latency MJPEG or H.264 RTSP with GPU Auto-AWB.",
+                text = "Automatically scans ports 5000, 8080, and 80 for your Raspberry Pi 3B+ Borewell camera server, syncing live optical-flow depth (ft / m) and preserved color settings.",
                 color = MutedText,
-                fontSize = 13.sp
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center
             )
             Spacer(Modifier.height(18.dp))
             Button(
@@ -748,7 +1171,7 @@ private fun EmptyConnectionPrompt(onOpenConnect: () -> Unit, isScanning: Boolean
             ) {
                 Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text(if (isScanning) "Scanning Wi-Fi..." else "Discover & Connect Pi 3B+", fontWeight = FontWeight.Bold)
+                Text(if (isScanning) "Scanning Ports 5000/8080/80..." else "Discover & Connect Pi 3B+", fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -769,7 +1192,7 @@ private fun ErrorConnectionCard(
             .fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(20.dp)) {
-            Text("Cannot Reach Pi 3B+ Stream", color = RecRed, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            Text("Cannot Reach Pi 3B+ Borewell Server", color = RecRed, fontWeight = FontWeight.Bold, fontSize = 17.sp)
             Spacer(Modifier.height(6.dp))
             Text(url, color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
             Spacer(Modifier.height(6.dp))
@@ -779,10 +1202,10 @@ private fun ErrorConnectionCard(
                 Button(onClick = onRetry) {
                     Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Retry")
+                    Text("Retry (All Ports)")
                 }
                 OutlinedButton(onClick = onConfigure) {
-                    Text("Change Pi IP / Protocol")
+                    Text("Change Pi IP / Port")
                 }
             }
         }
@@ -793,6 +1216,7 @@ private fun ErrorConnectionCard(
 private fun ConnectToPiSheet(
     state: CameraUiState,
     onUrlChange: (String) -> Unit,
+    onPortPreset: (Int) -> Unit,
     onProtocolPreset: (StreamProtocol) -> Unit,
     onToggleRtspTcp: (Boolean) -> Unit,
     onScanLan: () -> Unit,
@@ -803,6 +1227,7 @@ private fun ConnectToPiSheet(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 8.dp)
             .navigationBarsPadding()
     ) {
@@ -811,7 +1236,7 @@ private fun ConnectToPiSheet(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Connect to Raspberry Pi 3B+", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text("Connect to Pi 3B+ (All Ports)", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             FilledTonalButton(onClick = onScanLan, enabled = !state.isScanningLan) {
                 if (state.isScanningLan) {
                     CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
@@ -825,9 +1250,8 @@ private fun ConnectToPiSheet(
 
         Spacer(Modifier.height(12.dp))
 
-        // Discovered Pi 3B+ Devices
         if (state.discoveredDevices.isNotEmpty()) {
-            Text("Discovered on Network", color = AccentTeal, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text("Discovered Borewell Servers", color = AccentTeal, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
             state.discoveredDevices.forEach { dev ->
                 Card(
@@ -838,25 +1262,26 @@ private fun ConnectToPiSheet(
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Text(
-                            "${dev.hostname} (${dev.ip}) • ${dev.cameraName}",
+                            "${dev.hostname} (${dev.ip}:${dev.httpPort}) • ${dev.cameraName}",
                             color = Color.White,
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp
+                            fontSize = 13.5.sp
                         )
+                        val depthInfo = dev.depthFt?.let { String.format(Locale.US, " • Depth %.1f ft", it) } ?: ""
+                        val tempInfo = dev.cpuTempC?.let { String.format(Locale.US, " • CPU %.1f°C", it) } ?: ""
                         Text(
-                            "${dev.width}×${dev.height} @ ${dev.fps}fps" +
-                                (dev.cpuTempC?.let { " • CPU ${it}°C" } ?: ""),
+                            "Stream ${dev.streamPath}$depthInfo$tempInfo",
                             color = MutedText,
                             fontSize = 12.sp
                         )
                         Spacer(Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = { onSelectDevice(dev, false) }) {
-                                Text("Connect MJPEG (:8080)")
+                                Text("Connect (:${dev.httpPort})")
                             }
                             if (dev.rtspActive) {
                                 OutlinedButton(onClick = { onSelectDevice(dev, true) }) {
-                                    Text("RTSP H.264 (:8554)")
+                                    Text("RTSP (:8554)")
                                 }
                             }
                         }
@@ -866,17 +1291,30 @@ private fun ConnectToPiSheet(
             Spacer(Modifier.height(10.dp))
         }
 
-        // Protocol Mode Selector
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Quick Port & Protocol Presets", color = MutedText, fontSize = 12.sp)
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             FilterChip(
-                selected = state.protocol == StreamProtocol.MJPEG,
-                onClick = { onProtocolPreset(StreamProtocol.MJPEG) },
-                label = { Text("MJPEG Low-Latency (:8080)") }
+                selected = state.protocol == StreamProtocol.MJPEG && state.activeHttpPort == 5000,
+                onClick = { onPortPreset(5000) },
+                label = { Text("Flask :5000") }
+            )
+            FilterChip(
+                selected = state.protocol == StreamProtocol.MJPEG && state.activeHttpPort == 8080,
+                onClick = { onPortPreset(8080) },
+                label = { Text("HTTP :8080") }
+            )
+            FilterChip(
+                selected = state.protocol == StreamProtocol.MJPEG && state.activeHttpPort == 80,
+                onClick = { onPortPreset(80) },
+                label = { Text("Port :80") }
             )
             FilterChip(
                 selected = state.protocol == StreamProtocol.RTSP,
                 onClick = { onProtocolPreset(StreamProtocol.RTSP) },
-                label = { Text("RTSP H.264 (:8554)") }
+                label = { Text("RTSP :8554") }
             )
         }
 
@@ -885,18 +1323,24 @@ private fun ConnectToPiSheet(
         OutlinedTextField(
             value = state.streamUrl,
             onValueChange = onUrlChange,
-            label = { Text("Pi 3B+ Stream URL") },
+            label = { Text("Pi 3B+ Stream URL (auto-probes 5000 / 8080 / 80)") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
 
         Spacer(Modifier.height(6.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { onUrlChange("http://10.42.0.1:8080/stream.mjpg") }) {
-                Text("Pi Hotspot (10.42.0.1)", fontSize = 11.sp)
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(onClick = { onUrlChange("http://10.42.0.1:5000/video_feed") }) {
+                Text("Hotspot 10.42.0.1:5000", fontSize = 11.sp)
             }
-            OutlinedButton(onClick = { onUrlChange("rtsp://10.42.0.1:8554/cam") }) {
-                Text("Hotspot RTSP", fontSize = 11.sp)
+            OutlinedButton(onClick = { onUrlChange("http://192.168.4.1:5000/video_feed") }) {
+                Text("AP 192.168.4.1:5000", fontSize = 11.sp)
+            }
+            OutlinedButton(onClick = { onUrlChange("http://raspberrypi.local:5000/video_feed") }) {
+                Text("raspberrypi.local", fontSize = 11.sp)
             }
         }
 
@@ -907,7 +1351,7 @@ private fun ConnectToPiSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Force RTP-over-TCP (prevents Wi-Fi packet drop artifacts)", color = MutedText, fontSize = 13.sp)
+                Text("Force RTP-over-TCP", color = MutedText, fontSize = 13.sp)
                 Switch(checked = state.rtspForceTcp, onCheckedChange = onToggleRtspTcp)
             }
         }
@@ -921,118 +1365,13 @@ private fun ConnectToPiSheet(
             ) {
                 Icon(Icons.Default.PlayArrow, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("Start Live Stream", fontWeight = FontWeight.Bold)
+                Text("Connect Live Stream", fontWeight = FontWeight.Bold)
             }
             if (state.status != ConnectionStatus.DISCONNECTED) {
                 OutlinedButton(onClick = onDisconnect) {
                     Text("Disconnect")
                 }
             }
-        }
-        Spacer(Modifier.height(16.dp))
-    }
-}
-
-@Composable
-private fun PiRemoteConfigSheet(
-    state: CameraUiState,
-    onSelectColorMode: (ColorCorrectionMode) -> Unit,
-    onApply: (width: Int, height: Int, fps: Int, brightness: Int?, contrast: Int?) -> Unit
-) {
-    val resolutions = listOf(640 to 480, 1280 to 720, 1920 to 1080)
-    val fpsChoices = listOf(15, 24, 30, 60)
-
-    var selectedRes by remember {
-        mutableStateOf((state.telemetry?.width ?: state.videoWidth) to (state.telemetry?.height ?: state.videoHeight))
-    }
-    var selectedFps by remember { mutableIntStateOf(state.telemetry?.fpsTarget ?: 30) }
-    var tuneV4l2 by remember { mutableStateOf(false) }
-    var brightness by remember { mutableFloatStateOf(128f) }
-    var contrast by remember { mutableFloatStateOf(128f) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 8.dp)
-            .navigationBarsPadding()
-    ) {
-        Text("Pi 3B+ Camera & GPU AWB Controls", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        state.telemetry?.let { t ->
-            Text(
-                "${t.cameraName} (${t.devicePath}) • Backend: ${t.backend}",
-                color = AccentTeal,
-                fontSize = 12.sp
-            )
-        }
-
-        Spacer(Modifier.height(12.dp))
-        Text("Phone/Tablet GPU Color Correction (0% Pi CPU)", color = MutedText, fontSize = 13.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ColorCorrectionMode.entries.forEach { mode ->
-                FilterChip(
-                    selected = state.colorMode == mode,
-                    onClick = { onSelectColorMode(mode) },
-                    label = { Text(mode.chipLabel, fontSize = 12.sp) }
-                )
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-        Text("Pi 3B+ Capture Resolution", color = MutedText, fontSize = 13.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            resolutions.forEach { res ->
-                FilterChip(
-                    selected = selectedRes == res,
-                    onClick = { selectedRes = res },
-                    label = { Text("${res.first}×${res.second}") }
-                )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Text("Target Framerate (FPS)", color = MutedText, fontSize = 13.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            fpsChoices.forEach { fps ->
-                FilterChip(
-                    selected = selectedFps == fps,
-                    onClick = { selectedFps = fps },
-                    label = { Text("$fps FPS") }
-                )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("Send V4L2 Hardware Image Controls", color = MutedText, fontSize = 13.sp)
-            Switch(checked = tuneV4l2, onCheckedChange = { tuneV4l2 = it })
-        }
-
-        if (tuneV4l2) {
-            Text("Brightness: ${brightness.toInt()}", color = Color.White, fontSize = 12.sp)
-            Slider(value = brightness, onValueChange = { brightness = it }, valueRange = 0f..255f)
-            Text("Contrast: ${contrast.toInt()}", color = Color.White, fontSize = 12.sp)
-            Slider(value = contrast, onValueChange = { contrast = it }, valueRange = 0f..255f)
-        }
-
-        Spacer(Modifier.height(14.dp))
-        Button(
-            onClick = {
-                onApply(
-                    selectedRes.first,
-                    selectedRes.second,
-                    selectedFps,
-                    if (tuneV4l2) brightness.toInt() else null,
-                    if (tuneV4l2) contrast.toInt() else null
-                )
-            },
-            colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color(0xFF04221C)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Apply on Raspberry Pi 3B+", fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(16.dp))
     }
@@ -1047,13 +1386,13 @@ private fun CapturedGallerySheet(items: List<CapturedMediaItem>) {
             .padding(horizontal = 20.dp, vertical = 8.dp)
             .navigationBarsPadding()
     ) {
-        Text("Captured Snapshots & Recordings", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text("Captured Borewell Snapshots & Videos", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
         Text("Saved to Pictures/PiUsbCamera & Movies/PiUsbCamera", color = MutedText, fontSize = 12.sp)
         Spacer(Modifier.height(12.dp))
 
         if (items.isEmpty()) {
             Text(
-                "No snapshots or MP4 videos recorded yet. Tap the teal camera icon or red video button while streaming!",
+                "No snapshots or MP4 videos recorded yet. Tap SNAP or RECORD while viewing the live stream!",
                 color = MutedText,
                 fontSize = 13.sp,
                 modifier = Modifier.padding(vertical = 24.dp)
@@ -1082,7 +1421,7 @@ private fun CapturedGallerySheet(items: List<CapturedMediaItem>) {
                                 Icon(
                                     imageVector = if (item.isVideo) Icons.Default.Videocam else Icons.Default.CameraAlt,
                                     contentDescription = null,
-                                    tint = if (item.isVideo) RecRed else AccentTeal
+                                    tint = if (item.isVideo) RecRed else SnapBlue
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Column {
@@ -1124,7 +1463,7 @@ private fun CapturedGallerySheet(items: List<CapturedMediaItem>) {
                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         }
                                         runCatching {
-                                            context.startActivity(Intent.createChooser(shareIntent, "Share Capture"))
+                                            context.startActivity(Intent.createChooser(shareIntent, "Share Borewell Capture"))
                                         }
                                     }
                                 ) {

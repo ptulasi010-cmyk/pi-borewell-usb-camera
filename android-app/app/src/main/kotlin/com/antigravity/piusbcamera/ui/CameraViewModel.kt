@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.antigravity.piusbcamera.media.CapturedMediaItem
 import com.antigravity.piusbcamera.media.FrameMp4Recorder
 import com.antigravity.piusbcamera.media.MediaStoreHelper
+import com.antigravity.piusbcamera.network.BorewellColorConfig
 import com.antigravity.piusbcamera.network.PiDevice
 import com.antigravity.piusbcamera.network.PiDiscoveryAndApi
 import com.antigravity.piusbcamera.network.PiTelemetry
@@ -24,6 +25,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 enum class ConnectionStatus {
     DISCONNECTED,
@@ -34,24 +36,28 @@ enum class ConnectionStatus {
 }
 
 data class CameraUiState(
-    val streamUrl: String = "http://10.42.0.1:8080/stream.mjpg",
+    val streamUrl: String = "http://10.42.0.1:5000/video_feed",
+    val activeHttpPort: Int = 5000,
     val protocol: StreamProtocol = StreamProtocol.MJPEG,
     val rtspForceTcp: Boolean = true,
     val status: ConnectionStatus = ConnectionStatus.DISCONNECTED,
     val errorMessage: String? = null,
     val currentBitmap: Bitmap? = null,
-    val videoWidth: Int = 1280,
-    val videoHeight: Int = 720,
+    val videoWidth: Int = 640,
+    val videoHeight: Int = 480,
     val liveFps: Float = 0f,
     val bitrateKbps: Int = 0,
     val telemetry: PiTelemetry? = null,
+    val borewellColor: BorewellColorConfig = BorewellColorConfig.PreservedDefaults,
+    val colorMode: ColorCorrectionMode = ColorCorrectionMode.PRESERVED_BOREWELL,
+    val colorBalance: ColorBalanceState = ColorBalanceState.BorewellPreset,
     val isScanningLan: Boolean = false,
     val discoveredDevices: List<PiDevice> = emptyList(),
     val isRecording: Boolean = false,
     val recordingElapsedSec: Int = 0,
+    val alsoRecordOnPiSd: Boolean = false,
+    val piSdRecordingDownloadUrl: String? = null,
     val shutterFlash: Boolean = false,
-    val colorMode: ColorCorrectionMode = ColorCorrectionMode.AUTO,
-    val colorBalance: ColorBalanceState = ColorBalanceState.BorewellPreset,
     val rotationDeg: Int = 0,
     val mirrorHorizontal: Boolean = false,
     val flipVertical: Boolean = false,
@@ -72,6 +78,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var streamJob: Job? = null
     private var telemetryJob: Job? = null
     private var rtspAwbJob: Job? = null
+    private var colorPushJob: Job? = null
     private var recordingTimerJob: Job? = null
     private var rtspRecordGrabJob: Job? = null
 
@@ -87,52 +94,131 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateUrlInput(newUrl: String) {
+        val hp = PiDiscoveryAndApi.extractHostAndHttpPort(newUrl, _uiState.value.activeHttpPort)
         _uiState.update {
             it.copy(
                 streamUrl = newUrl,
+                activeHttpPort = hp?.second ?: it.activeHttpPort,
                 protocol = PiDiscoveryAndApi.detectProtocol(newUrl)
+            )
+        }
+    }
+
+    fun selectPortPreset(port: Int) {
+        val host = PiDiscoveryAndApi.extractHostAndHttpPort(_uiState.value.streamUrl)?.first ?: "10.42.0.1"
+        val nextUrl = PiDiscoveryAndApi.buildMjpegUrl(host, port, "/video_feed")
+        _uiState.update {
+            it.copy(
+                streamUrl = nextUrl,
+                activeHttpPort = port,
+                protocol = StreamProtocol.MJPEG
             )
         }
     }
 
     fun selectProtocolPreset(protocol: StreamProtocol) {
         val current = _uiState.value.streamUrl
-        val hostPair = PiDiscoveryAndApi.extractHostAndHttpPort(current)
+        val hostPair = PiDiscoveryAndApi.extractHostAndHttpPort(current, _uiState.value.activeHttpPort)
         val host = hostPair?.first ?: "10.42.0.1"
-        val httpPort = hostPair?.second ?: 8080
+        val httpPort = hostPair?.second ?: 5000
         val nextUrl = when (protocol) {
-            StreamProtocol.MJPEG -> "http://$host:$httpPort/stream.mjpg"
+            StreamProtocol.MJPEG -> PiDiscoveryAndApi.buildMjpegUrl(host, httpPort, "/video_feed")
             StreamProtocol.RTSP -> "rtsp://$host:8554/cam"
         }
-        _uiState.update { it.copy(streamUrl = nextUrl, protocol = protocol) }
+        _uiState.update { it.copy(streamUrl = nextUrl, activeHttpPort = httpPort, protocol = protocol) }
     }
 
     fun toggleRtspTcp(forceTcp: Boolean) {
         _uiState.update { it.copy(rtspForceTcp = forceTcp) }
     }
 
+    fun toggleAlsoRecordOnPiSd(enabled: Boolean) {
+        _uiState.update { it.copy(alsoRecordOnPiSd = enabled) }
+    }
+
+    fun clearPiSdDownloadUrl() {
+        _uiState.update { it.copy(piSdRecordingDownloadUrl = null) }
+    }
+
     fun cycleColorMode() {
         _uiState.update { state ->
             val next = state.colorMode.next()
-            val nextBalance = if (next == ColorCorrectionMode.BOREWELL_PRESET) {
-                ColorBalanceState.BorewellPreset
-            } else {
-                state.colorBalance
-            }
-            state.copy(colorMode = next, colorBalance = nextBalance)
+            state.copy(colorMode = next)
         }
     }
 
     fun setColorMode(mode: ColorCorrectionMode) {
-        _uiState.update { state ->
-            state.copy(
-                colorMode = mode,
-                colorBalance = if (mode == ColorCorrectionMode.BOREWELL_PRESET) {
-                    ColorBalanceState.BorewellPreset
-                } else {
-                    state.colorBalance
-                }
+        _uiState.update { it.copy(colorMode = mode) }
+    }
+
+    fun updateBorewellColorConfig(newCfg: BorewellColorConfig, syncToPi: Boolean = true) {
+        _uiState.update { it.copy(borewellColor = newCfg) }
+        if (!syncToPi) return
+
+        val hostPort = resolveControlHostAndPort() ?: return
+        colorPushJob?.cancel()
+        colorPushJob = viewModelScope.launch {
+            delay(110L) // Smooth debounce while dragging sliders
+            PiDiscoveryAndApi.updateBorewellColor(hostPort.first, hostPort.second, newCfg)
+        }
+    }
+
+    fun toggleBorewellColorBw() {
+        val cur = _uiState.value.borewellColor
+        updateBorewellColorConfig(cur.copy(colorMode = !cur.colorMode), syncToPi = true)
+    }
+
+    fun resetPreservedBorewellColor() {
+        val defaults = BorewellColorConfig.PreservedDefaults
+        _uiState.update {
+            it.copy(
+                borewellColor = defaults,
+                colorMode = ColorCorrectionMode.PRESERVED_BOREWELL
             )
+        }
+        val hostPort = resolveControlHostAndPort() ?: return
+        viewModelScope.launch {
+            val ok = PiDiscoveryAndApi.updateBorewellColor(hostPort.first, hostPort.second, defaults)
+            postMessage(
+                if (ok) "Restored preserved Borewell color settings on Pi & GPU"
+                else "Restored preserved Borewell display settings locally"
+            )
+        }
+    }
+
+    fun adjustBorewellDepth(action: String, deltaFt: Float = 0f) {
+        val hostPort = resolveControlHostAndPort() ?: run {
+            postMessage("Connect to the Raspberry Pi 3B+ first")
+            return
+        }
+        viewModelScope.launch {
+            val ok = PiDiscoveryAndApi.adjustBorewellDepth(hostPort.first, hostPort.second, action, deltaFt)
+            if (ok) {
+                val latest = PiDiscoveryAndApi.fetchPiStatus(hostPort.first, hostPort.second)
+                if (latest != null) {
+                    _uiState.update { it.copy(telemetry = latest) }
+                }
+            } else {
+                postMessage("Could not send depth adjustment to ${hostPort.first}:${hostPort.second}")
+            }
+        }
+    }
+
+    fun sendPiPowerAction(action: String) {
+        val hostPort = resolveControlHostAndPort() ?: run {
+            postMessage("Connect to the Raspberry Pi 3B+ first")
+            return
+        }
+        viewModelScope.launch {
+            val msg = PiDiscoveryAndApi.sendPiSystemPower(hostPort.first, hostPort.second, action)
+            if (msg != null) {
+                postMessage(msg)
+                if (action == "shutdown" || action == "reboot") {
+                    disconnect()
+                }
+            } else {
+                postMessage("Failed to send '$action' command to Raspberry Pi")
+            }
         }
     }
 
@@ -140,10 +226,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.isScanningLan) return
         viewModelScope.launch {
             _uiState.update { it.copy(isScanningLan = true) }
-            val devices = PiDiscoveryAndApi.discoverPiDevices()
+            val currentHost = PiDiscoveryAndApi.extractHostAndHttpPort(_uiState.value.streamUrl)?.first
+            val devices = PiDiscoveryAndApi.discoverPiDevices(extraCandidateHost = currentHost)
             _uiState.update { state ->
-                val updatedUrl = if (devices.isNotEmpty() && state.status == ConnectionStatus.DISCONNECTED) {
-                    devices.first().mjpegUrl
+                val first = devices.firstOrNull()
+                val updatedUrl = if (first != null && state.status == ConnectionStatus.DISCONNECTED) {
+                    first.mjpegUrl
                 } else {
                     state.streamUrl
                 }
@@ -151,14 +239,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     isScanningLan = false,
                     discoveredDevices = devices,
                     streamUrl = updatedUrl,
+                    activeHttpPort = first?.httpPort ?: state.activeHttpPort,
                     protocol = PiDiscoveryAndApi.detectProtocol(updatedUrl),
                     snackbarMessage = if (devices.isNotEmpty()) {
-                        "Found ${devices.size} Pi 3B+ camera server(s) on Wi-Fi"
+                        "Found ${devices.size} Pi 3B+ Borewell endpoint(s) across ports 5000/8080/80"
                     } else null
                 )
             }
             if (autoConnectFirst && devices.isNotEmpty()) {
-                connect(devices.first().mjpegUrl)
+                connectToDevice(devices.first())
             }
         }
     }
@@ -168,29 +257,54 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         connect(targetUrl, httpControlPort = device.httpPort)
     }
 
-    fun connect(urlOverride: String? = null, httpControlPort: Int = 8080) {
-        val url = (urlOverride ?: _uiState.value.streamUrl).trim()
-        if (url.isEmpty()) return
+    fun connect(urlOverride: String? = null, httpControlPort: Int? = null) {
+        val rawUrl = (urlOverride ?: _uiState.value.streamUrl).trim()
+        if (rawUrl.isEmpty()) return
         disconnect()
 
-        val protocol = PiDiscoveryAndApi.detectProtocol(url)
+        val initialProtocol = PiDiscoveryAndApi.detectProtocol(rawUrl)
+        val parsed = PiDiscoveryAndApi.extractHostAndHttpPort(rawUrl, httpControlPort ?: _uiState.value.activeHttpPort)
+        val initialPort = httpControlPort ?: parsed?.second ?: 5000
+
         _uiState.update {
             it.copy(
-                streamUrl = url,
-                protocol = protocol,
+                streamUrl = rawUrl,
+                activeHttpPort = initialPort,
+                protocol = initialProtocol,
                 status = ConnectionStatus.CONNECTING,
                 errorMessage = null
             )
         }
 
-        startTelemetryPolling(url, httpControlPort)
-
-        if (protocol == StreamProtocol.MJPEG) {
-            val hostPort = PiDiscoveryAndApi.extractHostAndHttpPort(url, httpControlPort)
+        if (initialProtocol == StreamProtocol.MJPEG) {
             streamJob = viewModelScope.launch {
+                // Auto-detect working port (5000, 8080, or 80) and stream path (/video_feed or /stream.mjpg)
+                var activeUrl = rawUrl
+                var activePort = initialPort
+                val host = parsed?.first
+                if (host != null) {
+                    val directProbe = PiDiscoveryAndApi.fetchPiStatus(host, initialPort)
+                    if (directProbe == null) {
+                        val autoResolved = PiDiscoveryAndApi.autoResolveWorkingStreamUrl(host)
+                        if (autoResolved != null) {
+                            activeUrl = autoResolved.mjpegUrl
+                            activePort = autoResolved.httpPort
+                            _uiState.update {
+                                it.copy(streamUrl = activeUrl, activeHttpPort = activePort)
+                            }
+                        }
+                    }
+                    // Sync preserved color settings from Pi /get_color if supported
+                    PiDiscoveryAndApi.fetchBorewellColor(host, activePort)?.let { remoteColor ->
+                        _uiState.update { it.copy(borewellColor = remoteColor) }
+                    }
+                }
+
+                startTelemetryPolling(activeUrl, activePort)
+
                 while (isActive) {
                     try {
-                        mjpegClient.stream(url).collect { frame ->
+                        mjpegClient.stream(activeUrl).collect { frame ->
                             val now = System.currentTimeMillis()
                             var nextBalance = _uiState.value.colorBalance
                             if (_uiState.value.colorMode == ColorCorrectionMode.AUTO && now - lastAwbSampleTimeMs >= 500L) {
@@ -220,8 +334,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     } catch (e: Exception) {
                         if (!isActive) break
-                        // Check if Pi 3B+ is online and simply waiting for a physical USB camera to be plugged in (HTTP 503)
-                        val piStat = hostPort?.let { PiDiscoveryAndApi.fetchPiStatus(it.first, it.second) }
+                        val piStat = host?.let { PiDiscoveryAndApi.fetchPiStatus(it, activePort) }
                         if (piStat != null && !piStat.cameraConnected) {
                             _uiState.update {
                                 it.copy(
@@ -246,8 +359,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     }
 
                     if (!isActive) break
-                    // Stream ended cleanly (e.g., USB camera unplugged mid-session); check if Pi is waiting for re-plug
-                    val piStat = hostPort?.let { PiDiscoveryAndApi.fetchPiStatus(it.first, it.second) }
+                    val piStat = host?.let { PiDiscoveryAndApi.fetchPiStatus(it, activePort) }
                     if (piStat != null && !piStat.cameraConnected) {
                         _uiState.update {
                             it.copy(
@@ -264,7 +376,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         } else {
-            // In RTSP mode, sample a tiny 16x16 frame twice per second for live GPU RenderEffect Auto-AWB
+            startTelemetryPolling(rawUrl, initialPort)
             rtspAwbJob = viewModelScope.launch {
                 while (isActive) {
                     delay(500L)
@@ -323,6 +435,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun resolveControlHostAndPort(): Pair<String, Int>? {
+        val s = _uiState.value
+        return PiDiscoveryAndApi.extractHostAndHttpPort(s.streamUrl, s.activeHttpPort)
+    }
+
     private fun startTelemetryPolling(url: String, defaultHttpPort: Int) {
         val hostPort = PiDiscoveryAndApi.extractHostAndHttpPort(url, defaultHttpPort) ?: return
         telemetryJob?.cancel()
@@ -342,12 +459,31 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         state.copy(
                             status = nextStatus,
                             telemetry = status,
-                            liveFps = if (state.protocol == StreamProtocol.RTSP) status.fpsActual.toFloat() else state.liveFps
+                            liveFps = if (state.protocol == StreamProtocol.RTSP || state.liveFps <= 0.1f) {
+                                status.fpsActual.toFloat()
+                            } else {
+                                state.liveFps
+                            }
                         )
                     }
                 }
-                delay(2000L)
+                delay(1000L)
             }
+        }
+    }
+
+    private fun currentHudWatermarkLabel(): String {
+        val t = _uiState.value.telemetry
+        return if (t != null) {
+            String.format(
+                Locale.US,
+                "Depth %.1f ft (%.2f m) • %.3f m/s",
+                t.depthFt,
+                t.depthM,
+                t.velocityMps
+            )
+        } else {
+            "Borewell Cam"
         }
     }
 
@@ -360,7 +496,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             if (bitmap == null) {
-                postMessage("No live video frame available to capture yet")
+                postMessage("No live camera frame available yet")
                 return@launch
             }
 
@@ -370,19 +506,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(shutterFlash = false) }
             }
 
-            val filter = buildAndroidColorMatrixFilter(state.colorMode, state.colorBalance)
+            val filter = buildAndroidColorMatrixFilter(state.colorMode, state.colorBalance, state.borewellColor)
             val saved = MediaStoreHelper.saveSnapshot(
                 context = getApplication(),
                 bitmap = bitmap,
                 includeTimestamp = state.showTimestampHud,
-                colorFilter = filter
+                colorFilter = filter,
+                hudLabel = currentHudWatermarkLabel()
             )
             if (state.protocol == StreamProtocol.RTSP) {
                 bitmap.recycle()
             }
             if (saved != null) {
                 refreshGallery()
-                postMessage("Saved snapshot ${saved.displayName} to Pictures/PiUsbCamera")
+                postMessage("Saved ${saved.displayName} to Pictures/PiUsbCamera")
             } else {
                 postMessage("Failed to save snapshot")
             }
@@ -400,11 +537,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun startRecording() {
         val state = _uiState.value
         if (state.status != ConnectionStatus.LIVE) {
-            postMessage("Connect to the Pi 3B+ live stream before recording")
+            postMessage("Connect to the live Borewell camera stream before recording")
             return
         }
 
-        val targetFps = (state.telemetry?.fpsTarget ?: 30).coerceIn(10, 60)
+        val targetFps = (state.telemetry?.fpsActual?.toInt()?.takeIf { it > 4 } ?: 20).coerceIn(10, 30)
         val tempFile = File(getApplication<Application>().cacheDir, "rec_${System.currentTimeMillis()}.mp4")
         val recorder = FrameMp4Recorder(
             outputFile = tempFile,
@@ -414,8 +551,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             includeTimestamp = state.showTimestampHud,
             colorFilterProvider = {
                 val cur = _uiState.value
-                buildAndroidColorMatrixFilter(cur.colorMode, cur.colorBalance)
-            }
+                buildAndroidColorMatrixFilter(cur.colorMode, cur.colorBalance, cur.borewellColor)
+            },
+            hudLabelProvider = { currentHudWatermarkLabel() }
         )
 
         try {
@@ -428,6 +566,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         activeRecorder = recorder
         _uiState.update { it.copy(isRecording = true, recordingElapsedSec = 0) }
 
+        // Optionally start Pi SD-card recording (/toggle_record) in tandem
+        if (state.alsoRecordOnPiSd) {
+            resolveControlHostAndPort()?.let { hp ->
+                viewModelScope.launch {
+                    PiDiscoveryAndApi.togglePiSideRecording(hp.first, hp.second)
+                }
+            }
+        }
+
         recordingTimerJob?.cancel()
         recordingTimerJob = viewModelScope.launch {
             while (isActive) {
@@ -436,9 +583,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // If streaming via RTSP TextureView, grab frames into the MP4 encoder
         if (state.protocol == StreamProtocol.RTSP) {
-            val frameIntervalMs = (1000L / targetFps.coerceAtMost(30)).coerceAtLeast(33L)
+            val frameIntervalMs = (1000L / targetFps).coerceAtLeast(33L)
             rtspRecordGrabJob?.cancel()
             rtspRecordGrabJob = viewModelScope.launch(Dispatchers.Default) {
                 while (isActive && activeRecorder != null) {
@@ -457,6 +603,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun stopRecording() {
         val recorder = activeRecorder ?: return
+        val wasPiSdEnabled = _uiState.value.alsoRecordOnPiSd
         activeRecorder = null
         recordingTimerJob?.cancel()
         recordingTimerJob = null
@@ -469,36 +616,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val saved = MediaStoreHelper.publishVideoFile(getApplication(), mp4File)
             if (saved != null) {
                 refreshGallery()
-                postMessage("Saved video ${saved.displayName} to Movies/PiUsbCamera")
+                postMessage("Saved ${saved.displayName} to Movies/PiUsbCamera")
             } else {
                 postMessage("Recording was too short or could not be finalized")
             }
-        }
-    }
 
-    fun applyRemotePiSettings(width: Int, height: Int, fps: Int, brightness: Int?, contrast: Int?) {
-        val hostPort = PiDiscoveryAndApi.extractHostAndHttpPort(_uiState.value.streamUrl) ?: run {
-            postMessage("Set a valid Pi 3B+ IP/URL first")
-            return
-        }
-        viewModelScope.launch {
-            val ok = PiDiscoveryAndApi.updatePiCameraConfig(
-                host = hostPort.first,
-                httpPort = hostPort.second,
-                width = width,
-                height = height,
-                fps = fps,
-                brightness = brightness,
-                contrast = contrast
-            )
-            if (ok) {
-                postMessage("Updated Pi 3B+ camera to ${width}x${height} @ ${fps}fps")
-                if (_uiState.value.status == ConnectionStatus.LIVE && _uiState.value.protocol == StreamProtocol.MJPEG) {
-                    delay(500L)
-                    connect()
+            if (wasPiSdEnabled) {
+                resolveControlHostAndPort()?.let { hp ->
+                    val res = PiDiscoveryAndApi.togglePiSideRecording(hp.first, hp.second)
+                    if (res.ok && !res.recording && res.filename != null) {
+                        val dlUrl = PiDiscoveryAndApi.buildPiFileDownloadUrl(hp.first, hp.second, res.filename)
+                        _uiState.update { it.copy(piSdRecordingDownloadUrl = dlUrl) }
+                    }
                 }
-            } else {
-                postMessage("Could not reach Pi 3B+ control API on ${hostPort.first}:${hostPort.second}")
             }
         }
     }
@@ -509,10 +639,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleMirror() {
         _uiState.update { it.copy(mirrorHorizontal = !it.mirrorHorizontal) }
-    }
-
-    fun toggleFlipVertical() {
-        _uiState.update { it.copy(flipVertical = !it.flipVertical) }
     }
 
     fun toggleSbsMode() {

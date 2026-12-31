@@ -1,90 +1,61 @@
-# Pi 3B+ Wireless USB/UVC Camera & Android Monitor
+# Pi 3B+ Borewell Wireless USB Camera & Android Monitor
 
-End-to-end wireless USB/UVC camera streaming system tailored for **Raspberry Pi 3B+** and **Android**, inspired by the *USB Camera* Android app—without ads, third-party trackers, or OTG cable tether limitations on your phone.
+End-to-end wireless Borewell / UVC camera inspection system for **Raspberry Pi 3B+** (MacroSilicon / UVC capture card) and **Android** (Moto G57 Power 5G, Galaxy Tab S9 FE, Android 8.0+).
 
 ```
-[ USB / UVC Webcam ] ──USB 2.0──▶ [ Raspberry Pi 3B+ ] ══Wi-Fi / Hotspot══▶ [ Android App ]
-  (or HDMI Capture /               • Zero-reencode MJPEG (:8080)             • Auto-Discovery (UDP :5055)
-   Pi CSI Camera)                  • HW H.264 RTSP (:8554)                   • Live Low-Latency Monitor
-                                   • V4L2 Remote Controls                    • Hardware H.264 MP4 Recording
-                                   • UDP Auto-Discovery                      • JPEG Snapshots & SBS FPV View
+[ MacroSilicon / UVC Cam ] ──USB 2.0──▶ [ Raspberry Pi 3B+ ] ══Wi-Fi / Hotspot══▶ [ Android Borewell App ]
+  (/dev/video0..5)                       • Multi-Port Flask (:5000, :8080, :80)    • Auto-Probes 5000 / 8080 / 80
+                                         • Optical-Flow Depth (ft & m, ±10%)       • Gold Live Depth Badge (0.0 ft)
+                                         • Preserved Color Matrix & HSV            • Slide-Out Borewell Controls Drawer
+                                         • Pi SD Capture + /system Power           • GPU Display Filters + Auto-AWB
+                                         • UDP :5055 Auto-Discovery                • Depth-Stamped MP4 & Snapshots
 ```
 
 ---
 
-## Project Layout
+## Preserved Borewell Features Integrated into the Android App
 
-- **`pi-streamer/`** — Raspberry Pi 3B+ wireless streaming & discovery daemon
-  - `server.py` — Multi-client `TCP_NODELAY` MJPEG server (`/stream.mjpg`), instant full-res snapshot grabber (`/snapshot.jpg`), live Pi 3B+ telemetry (`/api/status`), V4L2 hardware reconfiguration (`/api/config`), and UDP LAN broadcast discovery responder (`:5055`). Uses zero-reencode V4L2 MJPEG passthrough (`<5%` Pi 3B+ CPU at 720p30/1080p30).
-  - `start_rtsp.sh` & `mediamtx.yml` — Hardware-accelerated H.264 RTSP publisher using either the webcam's native H.264 UVC stream or the Pi 3B+'s VideoCore IV hardware encoder (`h264_v4l2m2m`) via MediaMTX (`rtsp://<pi-ip>:8554/cam`).
-  - `setup_pi.sh` — One-command installer & `systemd` service setup for Raspberry Pi OS (Bookworm / Bullseye).
-  - `pi_hotspot.sh` — Optional Wi-Fi Access Point helper (`10.42.0.1`) so your Android phone connects directly to the Pi 3B+ outdoors without a router.
-- **`android-app/`** — Native Android application (Kotlin, Jetpack Compose, AndroidX Media3 RTSP, Hardware `MediaCodec` MP4 Recorder)
-  - Automatic Wi-Fi / Hotspot Pi 3B+ discovery
-  - Dual streaming engines: **Low-Latency MJPEG** (`:8080/stream.mjpg`) and **Low-Latency H.264 RTSP** (`:8554/cam`)
-  - **GPU-Accelerated Auto-AWB & Borewell Preset (`0%` Pi 3B+ CPU cost):** Cycles between `AWB: AUTO` (500 ms smoothed Gray-World white balance + white LED hotspot glare guard on a 16×16 downsample), `AWB: BOREWELL` (manual preset neutralizing warm IR-less red/orange cast & LED glare), and `AWB: OFF` across MJPEG preview, SBS FPV view, Android 12+ RTSP `RenderEffect`, JPEG snapshots, and H.264 MP4 recordings
-  - **Record Video (`.mp4`)** saved to `Movies/PiUsbCamera` and **Capture Snapshot (`.jpg`)** saved to `Pictures/PiUsbCamera`
-  - Pinch-to-zoom (`1x–5x`), pan, `90°` rotation, horizontal mirror, Side-by-Side (SBS / FPV goggle) mode, rule-of-thirds grid, timestamp watermark, and remote Pi V4L2 resolution/FPS/brightness/contrast controls.
+1. **Multi-Port Automatic Discovery & Connection (`5000`, `8080`, `80`):**
+   - Automatically scans and connects across **Flask `:5000`**, **HTTP `:8080`**, and **Port `:80`** (`/video_feed` and `/stream.mjpg`) via both UDP broadcast (`:5055`) and active HTTP probing—working seamlessly with both your original Flask script and the upgraded `borewell_server.py`.
+2. **Optical-Flow Borewell Depth & Telemetry (`GET /telemetry`, `POST /adjust_depth`):**
+   - Top-right gold **`0.0 ft`** pill badge (tap to toggle `ft` + `m`), plus a 2×2 live telemetry grid in the **Borewell Controls (`☰`)** slide-out drawer showing **Depth (`m` + `±10%` range)**, **Speed (`m/s`)**, **Pi 3B+ CPU Temp (`°C`)**, and **FPS / Tracked Optical-Flow Points**.
+   - Manual depth calibration buttons: **`-10 ft`**, **`-1 ft`**, **`+1 ft`**, **`+10 ft`**, and **`Reset`**.
+3. **Preserved Exact Default Color Settings (`GET /get_color`, `POST /set_color`, GPU `ColorMatrix`):**
+   - **`● Color Mode` / `○ B&W Mode`** toggle and collapsible **Preserved Sliders** panel matching every parameter:
+     - *Pi Backend Color Matrix:* `r_ratio = 0.79`, `g_ratio = 0.95`, `b_ratio = 0.41`, `sat = 1.61`, `hue = 0`
+     - *Android GPU Display Filters (`0%` Pi CPU):* `css_bright = 108%`, `css_contrast = 88%`, `css_sat = 110%`, `css_hue = 0°`, `css_sepia = 8%`, `yellow_bal = -19`
+   - Also includes **`FILTER: AUTO AWB`** (500 ms smoothed Gray-World white balance + white LED glare guard) and one-tap **Reset Preserved Defaults**.
+4. **Depth-Stamped Recording & Snapshots + Optional Pi SD Recording:**
+   - **Red `RECORD` button:** Hardware-encodes H.264 `.mp4` directly to Android Gallery (`Movies/PiUsbCamera`) with live depth (`ft` / `m`), velocity (`m/s`), and timestamp watermarked onto the video, plus optional tandem recording onto the Pi's `/home/pi/captures` (`POST /toggle_record` + `/download/<file>`).
+   - **Blue `SNAP` button:** Saves high-resolution `.jpg` snapshots (`borewell_snap_YYYYMMDD_HHMMSS.jpg`) to `Pictures/PiUsbCamera` with live Borewell depth watermark.
+5. **Raspberry Pi System Power (`POST /system`):**
+   - Confirmation-protected **Reboot** and **Shutdown** buttons inside the Borewell Controls drawer.
 
 ---
 
 ## 1. Raspberry Pi 3B+ Setup
 
-1. Plug your USB/UVC webcam (or USB HDMI capture card) into one of the Pi 3B+'s 4 USB Type-A ports.
-2. Copy the `pi-streamer/` directory to your Raspberry Pi 3B+ and run the installer:
+Copy `pi-3b-streamer.tar.gz` to your Raspberry Pi 3B+, plug in your MacroSilicon USB capture card or UVC camera, and run:
 
 ```bash
+tar -xzf pi-3b-streamer.tar.gz
 cd pi-streamer
-chmod +x setup_pi.sh pi_hotspot.sh start_rtsp.sh server.py
+chmod +x setup_pi.sh pi_hotspot.sh borewell_server.py
 ./setup_pi.sh
 ```
 
-This installs `ffmpeg` and `v4l-utils`, downloads `mediamtx` for H.264 RTSP, and enables `pi-usbcam.service` on boot.
+`borewell_server.py` starts automatically on boot via `systemd` (`pi-usbcam.service`), listening simultaneously on ports **`5000`**, **`8080`**, and **`80`**!
 
-### Optional: Direct Phone-to-Pi Wi-Fi Hotspot (No Router Needed)
-Because the Raspberry Pi 3B+ features dual-band `802.11ac` Wi-Fi (`CYW43455`), you can turn it into a standalone wireless camera transmitter:
-
-```bash
-# 2.4GHz hotspot (longest range):
-./pi_hotspot.sh "Pi3B-USBCam" "picamera123" bg
-
-# Or 5GHz hotspot (highest throughput & lowest Wi-Fi interference):
-./pi_hotspot.sh "Pi3B-USBCam-5G" "picamera123" a
-```
-
-Connect your Android phone to that Wi-Fi SSID—the Pi 3B+ will always be reachable at `10.42.0.1` (`http://10.42.0.1:8080/stream.mjpg` and `rtsp://10.42.0.1:8554/cam`).
-
-### Pi 3B+ Hardware Tips (Avoiding Flicker & Disconnects)
-- **Power Supply:** Use a genuine **5V / 2.5A+** power supply on the Pi 3B+. High-draw USB HDMI capture cards or 4K webcams can trigger under-voltage (`vcgencmd get_throttled`) and frame drops on weak cables.
-- **USB 2.0 Bandwidth:** All 4 USB ports on the Pi 3B+ share a single 480 Mbps USB 2.0 root hub (`LAN7515`). `1280x720 @ 30fps` or `1920x1080 @ 30fps` in **MJPEG** or native **H.264** fits comfortably (`~15–40 Mbps`) with minimal CPU load.
+*(Optional standalone field Wi-Fi Hotspot without a router: `./pi_hotspot.sh "Borewell-Pi3B" "picamera123" bg` -> Pi IP `10.42.0.1`)*
 
 ---
 
-## 2. Android App Setup & Build
+## 2. Android App Installation
 
-### Install Prebuilt Debug APK
-Transfer `android-app/app/build/outputs/apk/debug/app-debug.apk` to your Android phone (Android 8.0 / API 26+) and open it to install, or install via ADB:
-
-```bash
-adb install -r android-app/app/build/outputs/apk/debug/app-debug.apk
-```
-
-### Build from Source
-Open `android-app/` in **Android Studio** or build from the command line:
+Install `dist/pi-usb-camera.apk` onto your Android phone or tablet:
 
 ```bash
-cd android-app
-./gradlew assembleDebug
+adb install -r dist/pi-usb-camera.apk
 ```
 
----
-
-## 3. Using the App
-
-1. Ensure your Android phone and Raspberry Pi 3B+ are on the same Wi-Fi network (or connected to the Pi's Wi-Fi hotspot).
-2. Open **Pi USB Camera** and tap **Discover & Connect Pi 3B+ -> Scan Wi-Fi**.
-3. Tap **Connect MJPEG (:8080)** for ultra-low-latency frame-by-frame UVC MJPEG monitoring, or **RTSP H.264 (:8554)** for bandwidth-efficient H.264 streaming.
-4. Use the bottom dock to:
-   - Tap the **teal camera button** to save a full-resolution `.jpg` snapshot to `Pictures/PiUsbCamera`.
-   - Tap the **center video shutter** to record hardware-encoded H.264 `.mp4` video to `Movies/PiUsbCamera`.
-   - Tap **Pi Cam** to remotely switch the Pi 3B+'s capture resolution (`640×480`, `1280×720`, `1920×1080`), framerate, or V4L2 brightness/contrast.
+Open **Pi USB Camera**, tap **Connect Pi -> Scan Wi-Fi** (or enter your Pi's IP—it will automatically detect port `5000`, `8080`, or `80`), and open the top-left **`☰` Borewell Controls** drawer to access telemetry, manual depth offsets, preserved color sliders, and Pi power controls.

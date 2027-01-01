@@ -531,6 +531,23 @@ object PiDiscoveryAndApi {
             if (resp.optBoolean("ok", false)) resp.optString("msg", "Command sent") else null
         }
 
+    suspend fun sendGpsToPi(
+        host: String,
+        httpPort: Int,
+        lat: Double,
+        lon: Double,
+        altM: Double?,
+        accM: Float?
+    ): Boolean = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("lat", lat)
+            put("lon", lon)
+            if (altM != null) put("alt_m", altM)
+            if (accM != null) put("acc_m", accM.toDouble())
+        }
+        postJson(host, httpPort, "/set_gps", payload) != null
+    }
+
     private fun postJson(host: String, httpPort: Int, path: String, payload: JSONObject): JSONObject? {
         val portPart = if (httpPort == 80) "" else ":$httpPort"
         var conn: HttpURLConnection? = null

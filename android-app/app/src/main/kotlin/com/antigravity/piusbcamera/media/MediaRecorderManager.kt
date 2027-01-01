@@ -18,6 +18,8 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.view.Surface
+import androidx.exifinterface.media.ExifInterface
+import com.antigravity.piusbcamera.location.GpsCoordinate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -25,6 +27,7 @@ import java.io.FileInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 data class CapturedMediaItem(
     val uri: Uri,
@@ -42,44 +45,69 @@ object MediaStoreHelper {
         source: Bitmap,
         colorFilter: ColorMatrixColorFilter?,
         includeTimestamp: Boolean,
-        label: String = "Pi 3B+ USB Cam"
+        label: String = "Borewell Cam",
+        gpsLine: String? = null
     ): Bitmap {
-        if (colorFilter == null && !includeTimestamp) return source
+        if (colorFilter == null && !includeTimestamp && gpsLine == null) return source
         val out = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
             this.colorFilter = colorFilter
         }
         canvas.drawBitmap(source, 0f, 0f, paint)
-        if (includeTimestamp) {
-            drawTimestampWatermark(canvas, out.width, out.height, label)
+        if (includeTimestamp || gpsLine != null) {
+            drawHudWatermark(canvas, out.width, out.height, includeTimestamp, label, gpsLine)
         }
         return out
     }
 
-    fun drawTimestampWatermark(canvas: Canvas, width: Int, height: Int, label: String) {
-        val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
-        val text = "$ts  •  $label"
-        val textSizePx = (height * 0.032f).coerceIn(18f, 42f)
+    fun drawHudWatermark(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        includeTimestamp: Boolean,
+        label: String,
+        gpsLine: String?
+    ) {
+        val lines = mutableListOf<String>()
+        if (includeTimestamp) {
+            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+            lines.add("$ts  •  $label")
+        }
+        if (!gpsLine.isNullOrBlank()) {
+            lines.add(gpsLine)
+        }
+        if (lines.isEmpty()) return
+
+        val textSizePx = (height * 0.030f).coerceIn(16f, 38f)
+        val lineGap = textSizePx * 0.32f
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             textSize = textSizePx
             isFakeBoldText = true
             setShadowLayer(4f, 1f, 1f, Color.BLACK)
         }
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(135, 8, 14, 24)
+        val gpsPaint = Paint(textPaint).apply {
+            color = Color.rgb(128, 242, 210)
         }
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(148, 8, 14, 24)
+        }
+
         val pad = textSizePx * 0.45f
-        val textWidth = textPaint.measureText(text)
-        val rect = RectF(
-            pad,
-            height - textSizePx - pad * 2.2f,
-            pad * 2.4f + textWidth,
-            height - pad * 0.6f
-        )
+        val maxTextWidth = lines.maxOf { textPaint.measureText(it) }
+        val totalTextHeight = lines.size * textSizePx + (lines.size - 1) * lineGap
+        val top = height - totalTextHeight - pad * 2.2f
+        val bottom = height - pad * 0.6f
+        val rect = RectF(pad, top, pad * 2.4f + maxTextWidth, bottom)
         canvas.drawRoundRect(rect, 10f, 10f, bgPaint)
-        canvas.drawText(text, pad * 1.7f, height - pad * 1.15f, textPaint)
+
+        var baselineY = top + pad * 0.72f + textSizePx * 0.85f
+        lines.forEachIndexed { idx, line ->
+            val p = if (idx > 0 || (!includeTimestamp && gpsLine != null)) gpsPaint else textPaint
+            canvas.drawText(line, pad * 1.7f, baselineY, p)
+            baselineY += textSizePx + lineGap
+        }
     }
 
     suspend fun saveSnapshot(
@@ -87,16 +115,19 @@ object MediaStoreHelper {
         bitmap: Bitmap,
         includeTimestamp: Boolean,
         colorFilter: ColorMatrixColorFilter? = null,
-        hudLabel: String = "Borewell Cam"
+        hudLabel: String = "Borewell Cam",
+        gpsCoordinate: GpsCoordinate? = null
     ): CapturedMediaItem? = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "borewell_snap_${stamp}.jpg"
+        val gpsLine = gpsCoordinate?.formatHudLine()
         val finalBitmap = processFrameForOutput(
             source = bitmap,
             colorFilter = colorFilter,
             includeTimestamp = includeTimestamp,
-            label = hudLabel
+            label = hudLabel,
+            gpsLine = gpsLine
         )
 
         val values = ContentValues().apply {
@@ -118,6 +149,27 @@ object MediaStoreHelper {
             if (finalBitmap !== bitmap) {
                 finalBitmap.recycle()
             }
+
+            // Write official EXIF GPS coordinates & Borewell depth description into the JPEG header
+            if (gpsCoordinate != null) {
+                runCatching {
+                    resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                        val exif = ExifInterface(pfd.fileDescriptor)
+                        exif.setLatLong(gpsCoordinate.latitude, gpsCoordinate.longitude)
+                        gpsCoordinate.altitudeM?.let { alt ->
+                            exif.setAttribute(
+                                ExifInterface.TAG_GPS_ALTITUDE_REF,
+                                if (alt >= 0.0) "0" else "1"
+                            )
+                            val altCm = (abs(alt) * 100.0).toLong()
+                            exif.setAttribute(ExifInterface.TAG_GPS_ALTITUDE, "$altCm/100")
+                        }
+                        exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "$hudLabel | ${gpsCoordinate.formatDecimalPair()}")
+                        exif.saveAttributes()
+                    }
+                }
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
                 resolver.update(uri, done, null, null)
@@ -197,7 +249,7 @@ object MediaStoreHelper {
             val args = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 arrayOf("%$folderFilter%")
             } else {
-                arrayOf(if (isVideo) "VID_%" else "IMG_%")
+                arrayOf(if (isVideo) "VID_%" else "borewell_%")
             }
 
             runCatching {
@@ -236,11 +288,6 @@ object MediaStoreHelper {
     }
 }
 
-/**
- * Hardware H.264 (AVC) MP4 video recorder using MediaCodec Surface input + MediaMuxer.
- * Applies the active AWB / Borewell ColorMatrix filter on-the-fly during drawing so recorded
- * MP4 inspection videos match the color-corrected live monitor view.
- */
 class FrameMp4Recorder(
     private val outputFile: File,
     rawWidth: Int,
@@ -248,9 +295,9 @@ class FrameMp4Recorder(
     private val fps: Int = 30,
     private val includeTimestamp: Boolean = true,
     private val colorFilterProvider: () -> ColorMatrixColorFilter? = { null },
-    private val hudLabelProvider: () -> String = { "Borewell Cam" }
+    private val hudLabelProvider: () -> String = { "Borewell Cam" },
+    private val gpsLineProvider: () -> String? = { null }
 ) {
-    // H.264 hardware encoders require even dimensions
     val width: Int = (rawWidth.coerceIn(320, 1920) / 2) * 2
     val height: Int = (rawHeight.coerceIn(240, 1080) / 2) * 2
 
@@ -298,13 +345,20 @@ class FrameMp4Recorder(
                 val canvas = surface.lockCanvas(null)
                 canvas.drawColor(Color.BLACK)
                 canvas.drawBitmap(bitmap, null, dstRect, paint)
-                if (includeTimestamp) {
-                    MediaStoreHelper.drawTimestampWatermark(canvas, width, height, hudLabelProvider())
+                val gpsLine = gpsLineProvider()
+                if (includeTimestamp || gpsLine != null) {
+                    MediaStoreHelper.drawHudWatermark(
+                        canvas = canvas,
+                        width = width,
+                        height = height,
+                        includeTimestamp = includeTimestamp,
+                        label = hudLabelProvider(),
+                        gpsLine = gpsLine
+                    )
                 }
                 surface.unlockCanvasAndPost(canvas)
                 drainEncoder(endOfStream = false)
             } catch (_: Exception) {
-                // Ignore transient frame errors during teardown
             }
         }
     }

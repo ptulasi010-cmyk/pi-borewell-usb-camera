@@ -360,6 +360,21 @@ def adjust_depth():
     return jsonify({"ok": True, "depth_ft": cur_ft, "depth_m": cur_m})
 
 
+@app.route("/set_gps", methods=["POST"])
+def set_gps():
+    data = request.get_json(silent=True) or {}
+    if "lat" not in data or "lon" not in data:
+        return jsonify({"ok": False, "error": "Missing lat/lon"}), 400
+    with state_lock:
+        telemetry["gps_lat"] = round(float(data["lat"]), 6)
+        telemetry["gps_lon"] = round(float(data["lon"]), 6)
+        if "alt_m" in data and data["alt_m"] is not None:
+            telemetry["gps_alt_m"] = round(float(data["alt_m"]), 1)
+        if "acc_m" in data and data["acc_m"] is not None:
+            telemetry["gps_acc_m"] = round(float(data["acc_m"]), 1)
+    return jsonify({"ok": True})
+
+
 @app.route("/snapshot", methods=["GET", "POST"])
 @app.route("/snapshot.jpg", methods=["GET"])
 def snapshot():

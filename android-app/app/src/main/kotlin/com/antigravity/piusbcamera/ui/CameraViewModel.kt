@@ -4,6 +4,8 @@ import android.app.Application
 import android.graphics.Bitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.antigravity.piusbcamera.location.GpsCoordinate
+import com.antigravity.piusbcamera.location.GpsLocationTracker
 import com.antigravity.piusbcamera.media.CapturedMediaItem
 import com.antigravity.piusbcamera.media.FrameMp4Recorder
 import com.antigravity.piusbcamera.media.MediaStoreHelper
@@ -51,6 +53,9 @@ data class CameraUiState(
     val borewellColor: BorewellColorConfig = BorewellColorConfig.PreservedDefaults,
     val colorMode: ColorCorrectionMode = ColorCorrectionMode.PRESERVED_BOREWELL,
     val colorBalance: ColorBalanceState = ColorBalanceState.BorewellPreset,
+    val gpsEnabled: Boolean = false,
+    val gpsLocationServicesOn: Boolean = true,
+    val gpsCoordinate: GpsCoordinate? = null,
     val isScanningLan: Boolean = false,
     val discoveredDevices: List<PiDevice> = emptyList(),
     val isRecording: Boolean = false,
@@ -73,11 +78,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
 
     private val mjpegClient = MjpegStreamClient()
+    private val gpsTracker = GpsLocationTracker(application)
     val rtspGrabber = RtspSurfaceGrabber()
 
     private var streamJob: Job? = null
     private var telemetryJob: Job? = null
     private var rtspAwbJob: Job? = null
+    private var gpsJob: Job? = null
     private var colorPushJob: Job? = null
     private var recordingTimerJob: Job? = null
     private var rtspRecordGrabJob: Job? = null
@@ -88,9 +95,75 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     @Volatile
     private var lastAwbSampleTimeMs: Long = 0L
 
+    @Volatile
+    private var lastPiGpsPushMs: Long = 0L
+
     init {
         refreshGallery()
+        if (gpsTracker.hasLocationPermission()) {
+            setGpsEnabled(true)
+        }
         scanForPiDevices(autoConnectFirst = false)
+    }
+
+    fun hasGpsPermission(): Boolean = gpsTracker.hasLocationPermission()
+
+    fun setGpsEnabled(enabled: Boolean) {
+        if (!enabled) {
+            gpsJob?.cancel()
+            gpsJob = null
+            _uiState.update { it.copy(gpsEnabled = false) }
+            return
+        }
+        if (!gpsTracker.hasLocationPermission()) {
+            _uiState.update { it.copy(gpsEnabled = false) }
+            return
+        }
+
+        val servicesOn = gpsTracker.isLocationServicesEnabled()
+        _uiState.update {
+            it.copy(
+                gpsEnabled = true,
+                gpsLocationServicesOn = servicesOn
+            )
+        }
+        if (!servicesOn) {
+            postMessage("Turn on Android Location Services to acquire Borewell GPS fix")
+        }
+
+        gpsJob?.cancel()
+        gpsJob = viewModelScope.launch {
+            gpsTracker.locationUpdates(intervalMs = 1000L).collect { coord ->
+                _uiState.update {
+                    it.copy(
+                        gpsCoordinate = coord,
+                        gpsLocationServicesOn = true
+                    )
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastPiGpsPushMs >= 4000L && _uiState.value.status != ConnectionStatus.DISCONNECTED) {
+                    lastPiGpsPushMs = now
+                    resolveControlHostAndPort()?.let { hp ->
+                        launch {
+                            PiDiscoveryAndApi.sendGpsToPi(
+                                host = hp.first,
+                                httpPort = hp.second,
+                                lat = coord.latitude,
+                                lon = coord.longitude,
+                                altM = coord.altitudeM,
+                                accM = coord.accuracyM
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshGpsLocationServiceState() {
+        if (_uiState.value.gpsEnabled && gpsTracker.hasLocationPermission()) {
+            setGpsEnabled(true)
+        }
     }
 
     fun updateUrlInput(newUrl: String) {
@@ -141,10 +214,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun cycleColorMode() {
-        _uiState.update { state ->
-            val next = state.colorMode.next()
-            state.copy(colorMode = next)
-        }
+        _uiState.update { state -> state.copy(colorMode = state.colorMode.next()) }
     }
 
     fun setColorMode(mode: ColorCorrectionMode) {
@@ -158,7 +228,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val hostPort = resolveControlHostAndPort() ?: return
         colorPushJob?.cancel()
         colorPushJob = viewModelScope.launch {
-            delay(110L) // Smooth debounce while dragging sliders
+            delay(110L)
             PiDiscoveryAndApi.updateBorewellColor(hostPort.first, hostPort.second, newCfg)
         }
     }
@@ -278,7 +348,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         if (initialProtocol == StreamProtocol.MJPEG) {
             streamJob = viewModelScope.launch {
-                // Auto-detect working port (5000, 8080, or 80) and stream path (/video_feed or /stream.mjpg)
                 var activeUrl = rawUrl
                 var activePort = initialPort
                 val host = parsed?.first
@@ -294,7 +363,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             }
                         }
                     }
-                    // Sync preserved color settings from Pi /get_color if supported
                     PiDiscoveryAndApi.fetchBorewellColor(host, activePort)?.let { remoteColor ->
                         _uiState.update { it.copy(borewellColor = remoteColor) }
                     }
@@ -507,19 +575,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val filter = buildAndroidColorMatrixFilter(state.colorMode, state.colorBalance, state.borewellColor)
+            val activeGps = if (state.gpsEnabled) state.gpsCoordinate else null
             val saved = MediaStoreHelper.saveSnapshot(
                 context = getApplication(),
                 bitmap = bitmap,
                 includeTimestamp = state.showTimestampHud,
                 colorFilter = filter,
-                hudLabel = currentHudWatermarkLabel()
+                hudLabel = currentHudWatermarkLabel(),
+                gpsCoordinate = activeGps
             )
             if (state.protocol == StreamProtocol.RTSP) {
                 bitmap.recycle()
             }
             if (saved != null) {
                 refreshGallery()
-                postMessage("Saved ${saved.displayName} to Pictures/PiUsbCamera")
+                val gpsNote = if (activeGps != null) " (GPS geotagged)" else ""
+                postMessage("Saved ${saved.displayName}$gpsNote")
             } else {
                 postMessage("Failed to save snapshot")
             }
@@ -553,7 +624,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val cur = _uiState.value
                 buildAndroidColorMatrixFilter(cur.colorMode, cur.colorBalance, cur.borewellColor)
             },
-            hudLabelProvider = { currentHudWatermarkLabel() }
+            hudLabelProvider = { currentHudWatermarkLabel() },
+            gpsLineProvider = {
+                val cur = _uiState.value
+                if (cur.gpsEnabled) cur.gpsCoordinate?.formatHudLine() else null
+            }
         )
 
         try {
@@ -566,7 +641,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         activeRecorder = recorder
         _uiState.update { it.copy(isRecording = true, recordingElapsedSec = 0) }
 
-        // Optionally start Pi SD-card recording (/toggle_record) in tandem
         if (state.alsoRecordOnPiSd) {
             resolveControlHostAndPort()?.let { hp ->
                 viewModelScope.launch {
@@ -664,11 +738,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
+    fun postUserMessage(msg: String) {
+        postMessage(msg)
+    }
+
     private fun postMessage(msg: String) {
         _uiState.update { it.copy(snackbarMessage = msg) }
     }
 
     override fun onCleared() {
+        gpsJob?.cancel()
         disconnect()
         rtspGrabber.release()
         super.onCleared()

@@ -106,4 +106,20 @@ class MjpegAndDiscoveryTest {
         assertTrue(state.bGain > 1.15f)
         assertTrue(state.brightnessOffset < -10f)
     }
+
+    @Test
+    fun `formats Borewell GPS coordinates for HUD watermark and survey clipboard`() {
+        val coord = com.antigravity.piusbcamera.location.GpsCoordinate(
+            latitude = 17.385044,
+            longitude = 78.486671,
+            altitudeM = 542.3,
+            accuracyM = 3.8f
+        )
+        assertEquals("17.385044°N, 78.486671°E", coord.formatLatLonHemisphere())
+        assertTrue(coord.formatHudLine().contains("17.385044°N, 78.486671°E"))
+        assertTrue(coord.formatHudLine().contains("Alt 542m"))
+        val survey = coord.formatSurveySummary(depthFt = 120.5, depthM = 36.73)
+        assertTrue(survey.contains("120.5 ft"))
+        assertTrue(survey.contains("17.385044, 78.486671"))
+    }
 }

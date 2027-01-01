@@ -1,7 +1,14 @@
 package com.antigravity.piusbcamera.ui
 
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -40,8 +47,11 @@ import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.GridOn
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
@@ -80,6 +90,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -103,6 +114,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.antigravity.piusbcamera.media.CapturedMediaItem
@@ -134,6 +148,7 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     var showConnectSheet by remember { mutableStateOf(false) }
     var showGallerySheet by remember { mutableStateOf(false) }
@@ -142,13 +157,51 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
 
+    // Runtime GNSS/GPS permission launcher
+    val gpsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            viewModel.setGpsEnabled(true)
+        } else {
+            viewModel.postUserMessage("Location permission is needed to stamp Borewell GPS coordinates")
+        }
+    }
+
+    val handleToggleGps: (Boolean) -> Unit = { wantEnable ->
+        if (!wantEnable) {
+            viewModel.setGpsEnabled(false)
+        } else if (viewModel.hasGpsPermission()) {
+            viewModel.setGpsEnabled(true)
+        } else {
+            gpsPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
+    }
+
+    // Re-check Location Services when user returns from Android Location Settings
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshGpsLocationServiceState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
     LaunchedEffect(state.snackbarMessage) {
         val msg = state.snackbarMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         viewModel.clearMessage()
     }
 
-    // Prompt user when a Pi-side SD recording finishes and is ready to download
     LaunchedEffect(state.piSdRecordingDownloadUrl) {
         val dlUrl = state.piSdRecordingDownloadUrl ?: return@LaunchedEffect
         runCatching {
@@ -172,6 +225,38 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
                         scope.launch { drawerState.close() }
                         showConnectSheet = true
                     },
+                    onToggleGps = handleToggleGps,
+                    onCopyGpsSurvey = {
+                        val coord = state.gpsCoordinate
+                        if (coord != null) {
+                            val summary = coord.formatSurveySummary(
+                                depthFt = state.telemetry?.depthFt ?: 0.0,
+                                depthM = state.telemetry?.depthM ?: 0.0
+                            )
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("Borewell GPS", summary))
+                            viewModel.postUserMessage("Copied Borewell GPS & Depth to clipboard")
+                        }
+                    },
+                    onOpenGpsInMaps = {
+                        val coord = state.gpsCoordinate
+                        if (coord != null) {
+                            val depthStr = String.format(Locale.US, "%.1fft", state.telemetry?.depthFt ?: 0.0)
+                            val uri = Uri.parse(
+                                "geo:${coord.latitude},${coord.longitude}?q=${coord.latitude},${coord.longitude}(Borewell+$depthStr)"
+                            )
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                            }.onFailure {
+                                viewModel.postUserMessage("No Maps app installed on device")
+                            }
+                        }
+                    },
+                    onOpenSystemLocationSettings = {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                        }
+                    },
                     onAdjustDepth = viewModel::adjustBorewellDepth,
                     onToggleColorBw = viewModel::toggleBorewellColorBw,
                     onSelectFilterMode = viewModel::setColorMode,
@@ -193,7 +278,7 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
                     .background(BgDeep)
                     .padding(innerPadding)
             ) {
-                // 1. Live Video Viewport (GPU Borewell Display Filter / Auto-AWB + Zoom/Pan/Rotate/SBS)
+                // 1. Live Video Viewport
                 VideoViewport(
                     state = state,
                     viewModel = viewModel,
@@ -208,7 +293,12 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
                         zoomScale = 1f
                         panOffset = Offset.Zero
                     },
-                    onOpenConnect = { showConnectSheet = true }
+                    onOpenConnect = { showConnectSheet = true },
+                    onOpenLocationSettings = {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                        }
+                    }
                 )
 
                 // 2. Snapshot Shutter Flash
@@ -234,7 +324,7 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
                         .statusBarsPadding()
                 )
 
-                // 4. Bottom Action Dock (RECORD + SNAP + Quick Filter/Viewport Tools)
+                // 4. Bottom Action Dock (GPS chip + Filter + RECORD + SNAP + Gallery)
                 BottomBorewellDock(
                     state = state,
                     onOpenConnect = { showConnectSheet = true },
@@ -245,6 +335,7 @@ fun PiCameraScreen(viewModel: CameraViewModel = viewModel()) {
                         viewModel.refreshGallery()
                         showGallerySheet = true
                     },
+                    onToggleGps = { handleToggleGps(!state.gpsEnabled) },
                     onCycleFilter = viewModel::cycleColorMode,
                     onToggleColorBw = viewModel::toggleBorewellColorBw,
                     onRotate = viewModel::rotate90,
@@ -342,7 +433,6 @@ private fun TopBorewellHud(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left: Circular ☰ Borewell Controls Menu Button + Connection Status Pill
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Surface(
                 color = Color(0xBF141414),
@@ -398,7 +488,6 @@ private fun TopBorewellHud(
             }
         }
 
-        // Right: Recording Timer + Preserved Gold Depth Badge (0.0 ft)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (state.isRecording) {
                 Surface(color = RecRed, shape = RoundedCornerShape(50)) {
@@ -448,6 +537,10 @@ private fun BorewellControlsDrawer(
     state: CameraUiState,
     onClose: () -> Unit,
     onOpenConnect: () -> Unit,
+    onToggleGps: (Boolean) -> Unit,
+    onCopyGpsSurvey: () -> Unit,
+    onOpenGpsInMaps: () -> Unit,
+    onOpenSystemLocationSettings: () -> Unit,
     onAdjustDepth: (String, Float) -> Unit,
     onToggleColorBw: () -> Unit,
     onSelectFilterMode: (ColorCorrectionMode) -> Unit,
@@ -466,7 +559,6 @@ private fun BorewellControlsDrawer(
             .verticalScroll(rememberScrollState())
             .padding(14.dp)
     ) {
-        // Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -525,7 +617,100 @@ private fun BorewellControlsDrawer(
                 .clickable { onOpenConnect() }
         )
 
-        // 2. Manual Depth Adjustment (-10 ft, -1 ft, +1 ft, +10 ft, Reset)
+        // 2. Borewell Site GPS (Offline Hardware GNSS + Geotagging)
+        DrawerSectionTitle("BOREWELL SITE GPS")
+        Surface(
+            color = Color(0xFF1A212D),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, Color(0xFF2D3B50), RoundedCornerShape(10.dp))
+        ) {
+            Column(modifier = Modifier.padding(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.LocationOn,
+                            contentDescription = null,
+                            tint = if (state.gpsEnabled) AccentTeal else MutedText,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "GPS Overlay & EXIF Tag",
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Switch(checked = state.gpsEnabled, onCheckedChange = onToggleGps)
+                }
+
+                if (state.gpsEnabled) {
+                    Spacer(Modifier.height(6.dp))
+                    val coord = state.gpsCoordinate
+                    if (!state.gpsLocationServicesOn) {
+                        Text(
+                            "Device Location Services are turned OFF.",
+                            color = DepthGold,
+                            fontSize = 11.5.sp
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        DrawerActionBtn("Turn On Device Location", Modifier.fillMaxWidth()) {
+                            onOpenSystemLocationSettings()
+                        }
+                    } else if (coord == null) {
+                        Text(
+                            "Acquiring GNSS/GPS satellite lock (works offline)...",
+                            color = DepthGold,
+                            fontSize = 11.5.sp
+                        )
+                    } else {
+                        Text(
+                            text = coord.formatLatLonHemisphere(),
+                            color = AccentTeal,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.5.sp
+                        )
+                        val altStr = coord.altitudeM?.let { String.format(Locale.US, "Alt %.1f m • ", it) } ?: ""
+                        val accStr = coord.accuracyM?.let { String.format(Locale.US, "±%.1f m", it) } ?: "Fix active"
+                        Text(
+                            text = "${altStr}Accuracy $accStr (${coord.provider.uppercase()})",
+                            color = MutedText,
+                            fontSize = 11.sp
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = onCopyGpsSurvey,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Copy GPS", fontSize = 11.sp)
+                            }
+                            OutlinedButton(
+                                onClick = onOpenGpsInMaps,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Maps Pin", fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Manual Depth Adjustment
         DrawerSectionTitle("MANUAL DEPTH")
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
             DrawerActionBtn("-10 ft", Modifier.weight(1f)) { onAdjustDepth("delta", -10f) }
@@ -538,7 +723,7 @@ private fun BorewellControlsDrawer(
             onAdjustDepth("reset", 0f)
         }
 
-        // 3. Color & Image (Preserved Color/B&W + Backend Ratios + GPU Display Filters)
+        // 4. Color & Image
         DrawerSectionTitle("COLOR & IMAGE")
         Button(
             onClick = onToggleColorBw,
@@ -640,7 +825,7 @@ private fun BorewellControlsDrawer(
             }
         }
 
-        // 4. Recording Options & Pi Connection
+        // 5. Recording Options & Pi Connection
         DrawerSectionTitle("RECORDING & PI LINK")
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -655,7 +840,7 @@ private fun BorewellControlsDrawer(
             onOpenConnect()
         }
 
-        // 5. Raspberry Pi System Power (/system)
+        // 6. Raspberry Pi System Power (/system)
         DrawerSectionTitle("RASPBERRY PI SYSTEM")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
@@ -762,7 +947,8 @@ private fun VideoViewport(
     panOffset: Offset,
     onTransform: (Float, Offset) -> Unit,
     onResetZoom: () -> Unit,
-    onOpenConnect: () -> Unit
+    onOpenConnect: () -> Unit,
+    onOpenLocationSettings: () -> Unit
 ) {
     val activeComposeColorFilter = remember(state.colorMode, state.colorBalance, state.borewellColor) {
         buildComposeColorFilter(state.colorMode, state.colorBalance, state.borewellColor)
@@ -906,19 +1092,28 @@ private fun VideoViewport(
             }
         }
 
-        // Live Timestamp + Borewell Depth + Speed HUD Overlay
-        if (state.showTimestampHud && state.status == ConnectionStatus.LIVE) {
+        // Live Timestamp + Borewell Depth + Site GPS HUD Overlay
+        if ((state.showTimestampHud && state.status == ConnectionStatus.LIVE) || state.gpsEnabled) {
             val t = state.telemetry
             val depthSummary = if (t != null) {
                 String.format(Locale.US, "Depth %.1f ft (%.2f m) • %.3f m/s", t.depthFt, t.depthM, t.velocityMps)
             } else {
                 "Borewell Cam"
             }
+            val gpsStatusLine = when {
+                !state.gpsEnabled -> null
+                !state.gpsLocationServicesOn -> "GPS OFF on phone — Tap to enable Location"
+                state.gpsCoordinate == null -> "GPS Acquiring satellite lock..."
+                else -> state.gpsCoordinate.formatHudLine()
+            }
             LiveClockOverlay(
+                showClock = state.showTimestampHud && state.status == ConnectionStatus.LIVE,
                 infoLabel = depthSummary,
+                gpsLine = gpsStatusLine,
+                onClickGps = if (state.gpsEnabled && !state.gpsLocationServicesOn) onOpenLocationSettings else null,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .padding(start = 16.dp, bottom = 152.dp)
+                    .padding(start = 14.dp, bottom = 154.dp)
             )
         }
     }
@@ -926,11 +1121,15 @@ private fun VideoViewport(
 
 @Composable
 private fun LiveClockOverlay(
+    showClock: Boolean,
     infoLabel: String,
+    gpsLine: String?,
+    onClickGps: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
     var clockText by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(showClock) {
+        if (!showClock) return@LaunchedEffect
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
         while (true) {
             clockText = fmt.format(Date())
@@ -938,17 +1137,29 @@ private fun LiveClockOverlay(
         }
     }
     Surface(
-        modifier = modifier,
-        color = Color.Black.copy(alpha = 0.6f),
-        shape = RoundedCornerShape(6.dp)
+        modifier = modifier.then(if (onClickGps != null) Modifier.clickable { onClickGps() } else Modifier),
+        color = Color.Black.copy(alpha = 0.65f),
+        shape = RoundedCornerShape(8.dp)
     ) {
-        Text(
-            text = "$clockText  •  $infoLabel",
-            color = Color.White.copy(alpha = 0.92f),
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-        )
+        Column(modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)) {
+            if (showClock) {
+                Text(
+                    text = "$clockText  •  $infoLabel",
+                    color = Color.White.copy(alpha = 0.94f),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            if (gpsLine != null) {
+                Text(
+                    text = gpsLine,
+                    color = AccentTeal,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
     }
 }
 
@@ -960,6 +1171,7 @@ private fun BottomBorewellDock(
     onSnapshot: () -> Unit,
     onToggleRecord: () -> Unit,
     onOpenGallery: () -> Unit,
+    onToggleGps: () -> Unit,
     onCycleFilter: () -> Unit,
     onToggleColorBw: () -> Unit,
     onRotate: () -> Unit,
@@ -977,13 +1189,24 @@ private fun BottomBorewellDock(
         shape = RoundedCornerShape(22.dp)
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-            // Quick Filter & Viewport Strip
+            // Quick Filter, GPS & Viewport Strip
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val gpsLabel = when {
+                    !state.gpsEnabled -> "GPS: OFF"
+                    state.gpsCoordinate != null -> "GPS: LOCKED"
+                    else -> "GPS: ON"
+                }
+                MiniToggleChip(
+                    label = gpsLabel,
+                    icon = Icons.Default.LocationOn,
+                    selected = state.gpsEnabled,
+                    onClick = onToggleGps
+                )
                 MiniToggleChip(
                     label = state.colorMode.chipLabel,
                     icon = Icons.Default.AutoFixHigh,
@@ -1009,7 +1232,6 @@ private fun BottomBorewellDock(
 
             Spacer(Modifier.height(10.dp))
 
-            // Primary Action Row (Pi Link, Controls Drawer, Red RECORD Circle, Blue SNAP Circle, Gallery)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -1029,7 +1251,6 @@ private fun BottomBorewellDock(
                     onClick = onOpenDrawer
                 )
 
-                // Preserved Red RECORD Button
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(
                         contentAlignment = Alignment.Center,
@@ -1055,7 +1276,6 @@ private fun BottomBorewellDock(
                     )
                 }
 
-                // Preserved Blue SNAP Button (#039BE5)
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(
                         contentAlignment = Alignment.Center,
@@ -1159,7 +1379,7 @@ private fun EmptyConnectionPrompt(onOpenConnect: () -> Unit, isScanning: Boolean
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "Automatically scans ports 5000, 8080, and 80 for your Raspberry Pi 3B+ Borewell camera server, syncing live optical-flow depth (ft / m) and preserved color settings.",
+                text = "Auto-scans ports 5000, 8080, and 80 for your Raspberry Pi 3B+ Borewell camera server, with offline GNSS/GPS geotagging and optical-flow depth tracking.",
                 color = MutedText,
                 fontSize = 13.sp,
                 textAlign = TextAlign.Center

@@ -180,6 +180,7 @@ object PiDiscoveryAndApi {
             socket = DatagramSocket().apply {
                 broadcast = true
                 soTimeout = 220
+                WifiNetworkBinder.bindDatagramSocketToWifi(this)
             }
             val payload = DISCOVERY_PAYLOAD.toByteArray(Charsets.UTF_8)
             val targets = LinkedHashSet<InetAddress>()
@@ -277,7 +278,7 @@ object PiDiscoveryAndApi {
         var conn: HttpURLConnection? = null
         try {
             val portPart = if (port == 80) "" else ":$port"
-            conn = (URL("http://$host$portPart/telemetry").openConnection() as HttpURLConnection).apply {
+            conn = WifiNetworkBinder.openHttpConnection(URL("http://$host$portPart/telemetry")).apply {
                 requestMethod = "GET"
                 connectTimeout = 700
                 readTimeout = 700
@@ -315,7 +316,7 @@ object PiDiscoveryAndApi {
         var conn2: HttpURLConnection? = null
         try {
             val portPart = if (port == 80) "" else ":$port"
-            conn2 = (URL("http://$host$portPart/api/status").openConnection() as HttpURLConnection).apply {
+            conn2 = WifiNetworkBinder.openHttpConnection(URL("http://$host$portPart/api/status")).apply {
                 requestMethod = "GET"
                 connectTimeout = 700
                 readTimeout = 700
@@ -354,7 +355,7 @@ object PiDiscoveryAndApi {
         // 1. Try Borewell Flask /telemetry first
         var conn: HttpURLConnection? = null
         try {
-            conn = (URL("http://$host$portPart/telemetry").openConnection() as HttpURLConnection).apply {
+            conn = WifiNetworkBinder.openHttpConnection(URL("http://$host$portPart/telemetry")).apply {
                 requestMethod = "GET"
                 connectTimeout = 1800
                 readTimeout = 1800
@@ -402,7 +403,7 @@ object PiDiscoveryAndApi {
         // 2. Fallback to /api/status
         var conn2: HttpURLConnection? = null
         try {
-            conn2 = (URL("http://$host$portPart/api/status").openConnection() as HttpURLConnection).apply {
+            conn2 = WifiNetworkBinder.openHttpConnection(URL("http://$host$portPart/api/status")).apply {
                 requestMethod = "GET"
                 connectTimeout = 1800
                 readTimeout = 1800
@@ -447,7 +448,7 @@ object PiDiscoveryAndApi {
         val portPart = if (httpPort == 80) "" else ":$httpPort"
         var conn: HttpURLConnection? = null
         try {
-            conn = (URL("http://$host$portPart/get_color").openConnection() as HttpURLConnection).apply {
+            conn = WifiNetworkBinder.openHttpConnection(URL("http://$host$portPart/get_color")).apply {
                 requestMethod = "GET"
                 connectTimeout = 1800
                 readTimeout = 1800
@@ -552,7 +553,7 @@ object PiDiscoveryAndApi {
         val portPart = if (httpPort == 80) "" else ":$httpPort"
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL("http://$host$portPart$path").openConnection() as HttpURLConnection).apply {
+            conn = WifiNetworkBinder.openHttpConnection(URL("http://$host$portPart$path")).apply {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 2500

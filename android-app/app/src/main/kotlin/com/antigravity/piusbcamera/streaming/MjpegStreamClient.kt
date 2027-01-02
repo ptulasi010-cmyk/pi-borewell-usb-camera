@@ -112,13 +112,15 @@ class MjpegStreamClient {
         var conn: HttpURLConnection? = null
         try {
             val normalized = if (url.contains("://")) url.trim() else "http://${url.trim()}"
-            conn = (URL(normalized).openConnection() as HttpURLConnection).apply {
+            com.antigravity.piusbcamera.network.WifiNetworkBinder.bindProcessForUrl(normalized)
+            conn = com.antigravity.piusbcamera.network.WifiNetworkBinder.openHttpConnection(URL(normalized)).apply {
                 requestMethod = "GET"
-                connectTimeout = 4000
-                readTimeout = 6000
+                connectTimeout = 5000
+                readTimeout = 12000
                 useCaches = false
                 setRequestProperty("Cache-Control", "no-cache")
-                setRequestProperty("Connection", "Keep-Alive")
+                // Never pool infinite multipart MJPEG streams; prevents stale socket ECONNABORTED
+                setRequestProperty("Connection", "close")
             }
             conn.connect()
             val code = conn.responseCode

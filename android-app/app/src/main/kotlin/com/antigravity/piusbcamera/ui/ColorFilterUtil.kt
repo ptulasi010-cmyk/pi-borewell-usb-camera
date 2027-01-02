@@ -9,22 +9,19 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * GPU Display Filter Modes:
- * - PRESERVED_BOREWELL: Applies preserved Borewell display sliders (css_bright=108, css_contrast=88,
- *   css_sat=110, css_hue=0, css_sepia=8, yellow_bal=-19, plus Color/B&W mode) on the Android GPU.
- * - AUTO_AWB: Dynamic 500ms Gray-World Auto White Balance + white LED hotspot glare guard.
- * - OFF: Unfiltered raw frame pass-through.
+ * 9 GPU-accelerated Borewell & Inspection Filter Presets (0% Raspberry Pi 3B+ CPU usage).
+ * Accessible inside the ☰ Borewell Controls slide-out drawer so the main video screen stays clean.
  */
-enum class ColorCorrectionMode(val chipLabel: String) {
-    PRESERVED_BOREWELL("FILTER: BOREWELL"),
-    AUTO("FILTER: AUTO AWB"),
-    OFF("FILTER: OFF");
-
-    fun next(): ColorCorrectionMode = when (this) {
-        PRESERVED_BOREWELL -> AUTO
-        AUTO -> OFF
-        OFF -> PRESERVED_BOREWELL
-    }
+enum class ColorCorrectionMode(val displayName: String, val subtitle: String) {
+    PRESERVED_BOREWELL("Preserved Default", "Exact Borewell color & CSS sliders"),
+    AUTO("Auto AWB", "Live Gray-World + LED glare guard"),
+    WATER_CLARITY("Clear Water", "Cuts murky underwater haze"),
+    CRACK_RUST("Crack & Rust", "High contrast for casing & joints"),
+    DEEP_DARK_BOOST("Night / Deep Boost", "Brightens dark wide shafts"),
+    ANTI_LED_GLARE("Anti-LED Glare", "Tames wet PVC/pipe reflections"),
+    SHARP_BW("High-Contrast B&W", "Sharp monochrome crack view"),
+    INVERT_NDT("Negative / NDT", "Inverts dark hairline fissures"),
+    OFF("Raw / Off", "Unfiltered camera feed");
 }
 
 data class ColorBalanceState(
@@ -39,9 +36,6 @@ data class ColorBalanceState(
     }
 }
 
-/**
- * Multiplies two 4x5 Android/Compose ColorMatrices (a after b: result = a * b).
- */
 internal fun concat4x5(a: FloatArray, b: FloatArray): FloatArray {
     val out = FloatArray(20)
     for (row in 0..3) {
@@ -63,16 +57,42 @@ internal fun concat4x5(a: FloatArray, b: FloatArray): FloatArray {
     return out
 }
 
+private fun saturationMatrix(s: Float): FloatArray {
+    val invS = 1f - s
+    val rLum = 0.213f * invS
+    val gLum = 0.715f * invS
+    val bLum = 0.072f * invS
+    return floatArrayOf(
+        rLum + s, gLum, bLum, 0f, 0f,
+        rLum, gLum + s, bLum, 0f, 0f,
+        rLum, gLum, bLum + s, 0f, 0f,
+        0f, 0f, 0f, 1f, 0f
+    )
+}
+
+private fun gainContrastOffsetMatrix(
+    rGain: Float,
+    gGain: Float,
+    bGain: Float,
+    contrast: Float,
+    brightnessOffset: Float
+): FloatArray {
+    val t = (-0.5f * contrast + 0.5f) * 255f + brightnessOffset
+    return floatArrayOf(
+        rGain * contrast, 0f, 0f, 0f, t,
+        0f, gGain * contrast, 0f, 0f, t,
+        0f, 0f, bGain * contrast, 0f, t,
+        0f, 0f, 0f, 1f, 0f
+    )
+}
+
 /**
- * Builds a single 4x5 GPU ColorMatrix implementing the preserved Borewell frontend CSS/Display
- * filters (css_bright, css_contrast, css_sat, css_hue, css_sepia, yellow_bal, and B&W mode).
- * Runs completely on the Android phone/tablet GPU in one pass!
+ * Builds the preserved Borewell frontend CSS/Display 4x5 GPU ColorMatrix.
  */
 fun buildBorewellDisplayMatrixValues(
     cfg: BorewellColorConfig,
     applyRgbRatiosOnGpu: Boolean = false
 ): FloatArray {
-    // Start with Identity (or optional client-side RGB ratios when streaming raw non-OpenCV MJPEG)
     val rInit = if (applyRgbRatiosOnGpu) cfg.rRatio else 1f
     val gInit = if (applyRgbRatiosOnGpu) cfg.gRatio else 1f
     val bInit = if (applyRgbRatiosOnGpu) cfg.bRatio else 1f
@@ -83,7 +103,6 @@ fun buildBorewellDisplayMatrixValues(
         0f, 0f, 0f, 1f, 0f
     )
 
-    // 1. B&W Mode (color_mode == false)
     if (!cfg.colorMode) {
         val bw = floatArrayOf(
             0.299f, 0.587f, 0.114f, 0f, 0f,
@@ -93,21 +112,9 @@ fun buildBorewellDisplayMatrixValues(
         )
         m = concat4x5(bw, m)
     } else {
-        // 2. Display Saturation (css_sat %, 100 = 1.0)
         val s = (cfg.cssSat / 100f).coerceIn(0f, 3f)
-        val invS = 1f - s
-        val rLum = 0.213f * invS
-        val gLum = 0.715f * invS
-        val bLum = 0.072f * invS
-        val satM = floatArrayOf(
-            rLum + s, gLum, bLum, 0f, 0f,
-            rLum, gLum + s, bLum, 0f, 0f,
-            rLum, gLum, bLum + s, 0f, 0f,
-            0f, 0f, 0f, 1f, 0f
-        )
-        m = concat4x5(satM, m)
+        m = concat4x5(saturationMatrix(s), m)
 
-        // 3. Display Hue Rotation (css_hue degrees)
         if (abs(cfg.cssHue) > 0.5f) {
             val rad = Math.toRadians(cfg.cssHue.toDouble())
             val cosVal = cos(rad).toFloat()
@@ -127,7 +134,6 @@ fun buildBorewellDisplayMatrixValues(
             m = concat4x5(hueM, m)
         }
 
-        // 4. Sepia Blend (css_sepia %, default 8%)
         val sep = (cfg.cssSepia / 100f).coerceIn(0f, 1f)
         if (sep > 0.001f) {
             val inv = 1f - sep
@@ -140,7 +146,6 @@ fun buildBorewellDisplayMatrixValues(
             m = concat4x5(sepM, m)
         }
 
-        // 5. Yellow Balance (yellow_bal, default -19 cools warm yellow/amber cast)
         if (abs(cfg.yellowBal) > 0.5f) {
             val yb = cfg.yellowBal.coerceIn(-100f, 100f)
             val rY = (1f + yb * 0.0018f).coerceIn(0.6f, 1.4f)
@@ -156,7 +161,6 @@ fun buildBorewellDisplayMatrixValues(
         }
     }
 
-    // 6. Display Brightness (css_bright %, default 108%) & Contrast (css_contrast %, default 88%)
     val br = (cfg.cssBright / 100f).coerceIn(0.2f, 2.5f)
     val ct = (cfg.cssContrast / 100f).coerceIn(0.2f, 2.5f)
     val scale = br * ct
@@ -170,14 +174,105 @@ fun buildBorewellDisplayMatrixValues(
     return concat4x5(bcM, m)
 }
 
+/**
+ * Resolves the 4x5 GPU ColorMatrix values for any of the 9 Borewell filter modes,
+ * or returns null when [ColorCorrectionMode.OFF] is selected.
+ */
+fun resolveFilterMatrixValues(
+    mode: ColorCorrectionMode,
+    awbState: ColorBalanceState,
+    borewellCfg: BorewellColorConfig = BorewellColorConfig.PreservedDefaults
+): FloatArray? {
+    return when (mode) {
+        ColorCorrectionMode.PRESERVED_BOREWELL ->
+            buildBorewellDisplayMatrixValues(borewellCfg)
+
+        ColorCorrectionMode.AUTO ->
+            buildColorMatrixValues(awbState)
+
+        ColorCorrectionMode.WATER_CLARITY -> {
+            // Cuts murky blue/cyan scatter under the water table and boosts warm rock contrast
+            val sat = saturationMatrix(1.18f)
+            val gain = gainContrastOffsetMatrix(
+                rGain = 1.16f,
+                gGain = 1.02f,
+                bGain = 0.84f,
+                contrast = 1.24f,
+                brightnessOffset = -4f
+            )
+            concat4x5(gain, sat)
+        }
+
+        ColorCorrectionMode.CRACK_RUST -> {
+            // High micro-contrast + iron/rust color separation for casing cracks, joints & corrosion
+            val sat = saturationMatrix(1.30f)
+            val gain = gainContrastOffsetMatrix(
+                rGain = 1.08f,
+                gGain = 0.98f,
+                bGain = 0.94f,
+                contrast = 1.38f,
+                brightnessOffset = -8f
+            )
+            concat4x5(gain, sat)
+        }
+
+        ColorCorrectionMode.DEEP_DARK_BOOST -> {
+            // Lifts shadows and distant dark borewell walls when LED light attenuates
+            val sat = saturationMatrix(1.10f)
+            val gain = gainContrastOffsetMatrix(
+                rGain = 1.26f,
+                gGain = 1.28f,
+                bGain = 1.30f,
+                contrast = 1.15f,
+                brightnessOffset = 24f
+            )
+            concat4x5(gain, sat)
+        }
+
+        ColorCorrectionMode.ANTI_LED_GLARE -> {
+            // Softens harsh close-range white LED hotspot reflections on wet PVC/steel pipes
+            gainContrastOffsetMatrix(
+                rGain = 0.86f,
+                gGain = 0.90f,
+                bGain = 0.96f,
+                contrast = 1.14f,
+                brightnessOffset = -24f
+            )
+        }
+
+        ColorCorrectionMode.SHARP_BW -> {
+            // High-contrast monochrome inspection view
+            val bw = floatArrayOf(
+                0.299f, 0.587f, 0.114f, 0f, 0f,
+                0.299f, 0.587f, 0.114f, 0f, 0f,
+                0.299f, 0.587f, 0.114f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
+            )
+            val ct = gainContrastOffsetMatrix(1f, 1f, 1f, contrast = 1.36f, brightnessOffset = -4f)
+            concat4x5(ct, bw)
+        }
+
+        ColorCorrectionMode.INVERT_NDT -> {
+            // Negative / Non-Destructive Testing (NDT) inversion makes dark hairline cracks stand out white
+            floatArrayOf(
+                -1f, 0f, 0f, 0f, 255f,
+                0f, -1f, 0f, 0f, 255f,
+                0f, 0f, -1f, 0f, 255f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        }
+
+        ColorCorrectionMode.OFF -> null
+    }
+}
+
 fun buildColorMatrixValues(state: ColorBalanceState): FloatArray {
-    val c = state.contrast
-    val t = (-0.5f * c + 0.5f) * 255f + state.brightnessOffset
-    return floatArrayOf(
-        state.rGain * c, 0f, 0f, 0f, t,
-        0f, state.gGain * c, 0f, 0f, t,
-        0f, 0f, state.bGain * c, 0f, t,
-        0f, 0f, 0f, 1f, 0f
+    return gainContrastOffsetMatrix(
+        rGain = state.rGain,
+        gGain = state.gGain,
+        bGain = state.bGain,
+        contrast = state.contrast,
+        brightnessOffset = state.brightnessOffset
     )
 }
 
@@ -190,13 +285,8 @@ fun buildComposeColorFilter(
     awbState: ColorBalanceState,
     borewellCfg: BorewellColorConfig = BorewellColorConfig.PreservedDefaults
 ): ColorFilter? {
-    return when (mode) {
-        ColorCorrectionMode.PRESERVED_BOREWELL ->
-            ColorFilter.colorMatrix(ColorMatrix(buildBorewellDisplayMatrixValues(borewellCfg)))
-        ColorCorrectionMode.AUTO ->
-            ColorFilter.colorMatrix(buildGpuColorMatrix(awbState))
-        ColorCorrectionMode.OFF -> null
-    }
+    val values = resolveFilterMatrixValues(mode, awbState, borewellCfg) ?: return null
+    return ColorFilter.colorMatrix(ColorMatrix(values))
 }
 
 fun buildAndroidColorMatrixFilter(
@@ -204,11 +294,7 @@ fun buildAndroidColorMatrixFilter(
     awbState: ColorBalanceState,
     borewellCfg: BorewellColorConfig = BorewellColorConfig.PreservedDefaults
 ): android.graphics.ColorMatrixColorFilter? {
-    val values = when (mode) {
-        ColorCorrectionMode.PRESERVED_BOREWELL -> buildBorewellDisplayMatrixValues(borewellCfg)
-        ColorCorrectionMode.AUTO -> buildColorMatrixValues(awbState)
-        ColorCorrectionMode.OFF -> return null
-    }
+    val values = resolveFilterMatrixValues(mode, awbState, borewellCfg) ?: return null
     return android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(values))
 }
 

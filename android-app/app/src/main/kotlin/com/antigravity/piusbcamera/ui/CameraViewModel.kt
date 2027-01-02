@@ -99,11 +99,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var lastPiGpsPushMs: Long = 0L
 
     init {
+        com.antigravity.piusbcamera.network.WifiNetworkBinder.init(application)
         refreshGallery()
         if (gpsTracker.hasLocationPermission()) {
             setGpsEnabled(true)
         }
-        scanForPiDevices(autoConnectFirst = false)
+        scanForPiDevices(autoConnectFirst = true)
     }
 
     fun hasGpsPermission(): Boolean = gpsTracker.hasLocationPermission()
@@ -211,10 +212,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearPiSdDownloadUrl() {
         _uiState.update { it.copy(piSdRecordingDownloadUrl = null) }
-    }
-
-    fun cycleColorMode() {
-        _uiState.update { state -> state.copy(colorMode = state.colorMode.next()) }
     }
 
     fun setColorMode(mode: ColorCorrectionMode) {
@@ -370,9 +367,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
                 startTelemetryPolling(activeUrl, activePort)
 
+                var consecutiveFailures = 0
                 while (isActive) {
+                    com.antigravity.piusbcamera.network.WifiNetworkBinder.bindProcessForUrl(activeUrl)
                     try {
                         mjpegClient.stream(activeUrl).collect { frame ->
+                            consecutiveFailures = 0
                             val now = System.currentTimeMillis()
                             var nextBalance = _uiState.value.colorBalance
                             if (_uiState.value.colorMode == ColorCorrectionMode.AUTO && now - lastAwbSampleTimeMs >= 500L) {
@@ -402,6 +402,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     } catch (e: Exception) {
                         if (!isActive) break
+                        consecutiveFailures++
                         val piStat = host?.let { PiDiscoveryAndApi.fetchPiStatus(it, activePort) }
                         if (piStat != null && !piStat.cameraConnected) {
                             _uiState.update {
@@ -415,15 +416,33 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             }
                             delay(1500L)
                             continue
-                        } else {
-                            _uiState.update {
-                                it.copy(
-                                    status = ConnectionStatus.ERROR,
-                                    errorMessage = e.localizedMessage ?: "Unable to reach Pi 3B+ stream"
-                                )
-                            }
-                            break
                         }
+
+                        // Keep last live frame smoothly displayed during fast Wi-Fi socket reconnects
+                        if (_uiState.value.currentBitmap != null && consecutiveFailures < 8) {
+                            delay(350L)
+                            continue
+                        }
+
+                        // If Pi restarted on another port, re-probe 5000 / 8080 / 80 automatically
+                        if (host != null && consecutiveFailures % 3 == 0) {
+                            PiDiscoveryAndApi.autoResolveWorkingStreamUrl(host)?.let { resolved ->
+                                activeUrl = resolved.mjpegUrl
+                                activePort = resolved.httpPort
+                                _uiState.update {
+                                    it.copy(streamUrl = activeUrl, activeHttpPort = activePort)
+                                }
+                            }
+                        }
+
+                        _uiState.update {
+                            it.copy(
+                                status = ConnectionStatus.ERROR,
+                                errorMessage = e.localizedMessage ?: "Reconnecting to Pi 3B+ stream..."
+                            )
+                        }
+                        delay(1800L)
+                        continue
                     }
 
                     if (!isActive) break
@@ -439,7 +458,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         }
                         delay(1500L)
                     } else {
-                        delay(1000L)
+                        delay(400L)
                     }
                 }
             }

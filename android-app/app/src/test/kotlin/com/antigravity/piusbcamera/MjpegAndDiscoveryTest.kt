@@ -122,4 +122,26 @@ class MjpegAndDiscoveryTest {
         assertTrue(survey.contains("120.5 ft"))
         assertTrue(survey.contains("17.385044, 78.486671"))
     }
+
+    @Test
+    fun `detects Pi Hotspot and local LAN hosts for explicit Wi-Fi socket binding`() {
+        assertTrue(com.antigravity.piusbcamera.network.WifiNetworkBinder.isLocalOrPrivateHost("10.42.0.1"))
+        assertTrue(com.antigravity.piusbcamera.network.WifiNetworkBinder.isLocalOrPrivateHost("192.168.4.1"))
+        assertTrue(com.antigravity.piusbcamera.network.WifiNetworkBinder.isLocalOrPrivateHost("172.20.10.2"))
+        assertTrue(com.antigravity.piusbcamera.network.WifiNetworkBinder.isLocalOrPrivateHost("raspberrypi.local"))
+        org.junit.Assert.assertFalse(com.antigravity.piusbcamera.network.WifiNetworkBinder.isLocalOrPrivateHost("8.8.8.8"))
+    }
+
+    @Test
+    fun `resolves valid 4x5 GPU ColorMatrix across all 9 Borewell filter presets`() {
+        for (mode in com.antigravity.piusbcamera.ui.ColorCorrectionMode.entries) {
+            val mat = com.antigravity.piusbcamera.ui.resolveFilterMatrixValues(mode, ColorBalanceState.BorewellPreset)
+            if (mode == com.antigravity.piusbcamera.ui.ColorCorrectionMode.OFF) {
+                org.junit.Assert.assertNull(mat)
+            } else {
+                assertNotNull("Expected non-null matrix for $mode", mat)
+                assertEquals(20, mat!!.size)
+            }
+        }
+    }
 }
